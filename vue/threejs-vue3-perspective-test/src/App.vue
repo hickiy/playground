@@ -1,116 +1,217 @@
 <template>
   <div class="app-container">
-    <div class="tips-panel">
-      <h3>建筑半剖 · 人眼机位</h3>
-      <p>相机默认在人眼高度 <b>1.65m</b>、<b>45°</b> 方位环视楼体，靠近相机的一半自动剖开。</p>
-      <p>左键拖拽环视、上下拖动调整俯仰，右键拖拽水平移动，滚轮缩放；右侧面板参数实时联动。</p>
-    </div>
-
+    <ThreeScene ref="sceneRef" @scene-state="onSceneState" />
     <aside class="param-panel">
-      <h3>机位参数</h3>
-      <div class="live-info">
-        <div class="live-title">实时机位</div>
-        <div class="live-row"><span>相机 X</span><b>{{ camera.pos.x.toFixed(2) }}</b></div>
-        <div class="live-row"><span>相机 Y</span><b>{{ camera.pos.y.toFixed(2) }}</b></div>
-        <div class="live-row"><span>相机 Z</span><b>{{ camera.pos.z.toFixed(2) }}</b></div>
-        <div class="live-row"><span>目标 X</span><b>{{ camera.target.x.toFixed(2) }}</b></div>
-        <div class="live-row"><span>目标 Y</span><b>{{ camera.target.y.toFixed(2) }}</b></div>
-        <div class="live-row"><span>目标 Z</span><b>{{ camera.target.z.toFixed(2) }}</b></div>
-        <div class="live-row"><span>俯仰角</span><b>{{ camera.pitch.toFixed(1) }}°</b></div>
-      </div>
+      <h3>场景控制</h3>
 
-      <div v-for="item in sliders" :key="item.key" class="param">
-        <div class="param-head">
-          <span>{{ item.label }}</span>
-          <b>{{ formatValue(item) }}</b>
+      <section class="control-group">
+        <h4>OrbitControls 轨道坐标</h4>
+        <div class="orbit-slider-list">
+          <label class="coordinate-axis">
+            <span class="coordinate-axis-label"><span>方位 θ (°)</span><b>{{ sceneState.orbit.theta.toFixed(1) }}</b></span>
+            <input class="param-slider" type="range" min="-180" max="180" step="1" :value="sceneState.orbit.theta" @input="updateOrbit('theta', $event)" />
+          </label>
+          <label class="coordinate-axis">
+            <span class="coordinate-axis-label"><span>极角 φ (°)</span><b>{{ sceneState.orbit.phi.toFixed(1) }}</b></span>
+            <input class="param-slider" type="range" min="0" max="180" step="1" :value="sceneState.orbit.phi" @input="updateOrbit('phi', $event)" />
+          </label>
+          <label class="coordinate-axis">
+            <span class="coordinate-axis-label"><span>轨道半径</span><b>{{ sceneState.orbit.radius.toFixed(2) }}</b></span>
+            <input class="param-slider" type="range" :min="sceneState.orbitLimits.minDistance" :max="sceneState.orbitLimits.maxDistance" step="0.1" :value="sceneState.orbit.radius" @input="updateOrbit('radius', $event)" />
+          </label>
         </div>
-        <input
-          type="range"
-          :min="item.min"
-          :max="item.max"
-          :step="item.step"
-          :value="camera[item.key]"
-          @input="onSliderInput(item.key, $event)"
+        <div class="coordinate-readout">
+          <span>OrbitControls.target</span>
+          <b>{{ formatVector(sceneState.target) }}</b>
+        </div>
+      </section>
+
+      <section class="control-group">
+        <h4>透视相机</h4>
+        <CoordinateEditor
+          title="相机位置 (world)"
+          :value="sceneState.position"
+          @change="updateVector('position', $event)"
         />
-      </div>
+        <CoordinateEditor
+          title="相机目标 (world)"
+          :value="sceneState.target"
+          @change="updateVector('target', $event)"
+        />
+        <label class="range-field">
+          <span>FOV <b>{{ sceneState.fov.toFixed(1) }}°</b></span>
+          <input class="param-slider" type="range" min="20" max="80" step="1" :value="sceneState.fov" @input="updateNumber('fov', $event)" />
+        </label>
+      </section>
 
-      <div class="step-buttons">
-        <button @click="stepView(1)">▲ 上一视角</button>
-        <button @click="stepView(-1)">▼ 下一视角</button>
+      <section class="control-group">
+        <h4>局部剖切</h4>
+        <label class="select-field">
+          <span>剖切模式</span>
+          <select :value="sceneState.sectionMode" @change="updateSectionMode">
+            <option value="fixed">固定剖切（冻结当前方向）</option>
+            <option value="follow-camera">随相机剖切</option>
+          </select>
+        </label>
+        <label class="range-field">
+          <span>剖切比例 <b>{{ sceneState.sectionRatio.toFixed(0) }}%</b></span>
+          <input
+            type="range"
+            min="0"
+            max="100"
+            step="1"
+            :value="sceneState.sectionRatio"
+            :disabled="sceneState.sectionMode === 'fixed'"
+            class="param-slider"
+            @input="updateNumber('sectionRatio', $event)"
+          />
+        </label>
+        <div class="mesh-heading">
+          <span>参与剖切的 Mesh</span>
+          <span>{{ selectedMeshCount }} / {{ sceneState.meshes.length }}</span>
+        </div>
+        <div v-if="sceneState.meshes.length" class="mesh-list">
+          <label v-for="mesh in sceneState.meshes" :key="mesh.id" class="mesh-option">
+            <input
+              type="checkbox"
+              :checked="mesh.selected"
+              @change="toggleMesh(mesh.id, $event)"
+            />
+            <span :title="mesh.label">{{ mesh.label }}</span>
+          </label>
+        </div>
+        <p v-else class="empty-list">正在载入模型 Mesh…</p>
+      </section>
+
+      <div class="actions">
+        <button class="reset" @click="resetView">重置场景</button>
+        <button class="copy" @click="copySceneParams">{{ copyLabel }}</button>
       </div>
-      <button class="reset" @click="resetView">一键回归</button>
-      <button class="copy" @click="copyCameraParams">{{ copyLabel }}</button>
     </aside>
-
-    <ThreeScene ref="sceneRef" @camera-change="onCameraChange" />
   </div>
 </template>
 
 <script setup>
-import { computed, reactive, ref } from 'vue'
+import { computed, defineComponent, h, reactive, ref } from 'vue'
 import ThreeScene from './components/ThreeScene.vue'
 
-const sliders = [
-  { key: 'height', label: '机位高度', unit: 'm', min: 0.5, max: 40, step: 0.05, decimals: 2 },
-  { key: 'azimuth', label: '方位角', unit: '°', min: 0, max: 359, step: 1, decimals: 0 },
-  { key: 'distance', label: '观察距离', unit: 'm', min: 10, max: 80, step: 0.5, decimals: 1 },
-  { key: 'panX', label: '水平平移 X', unit: 'm', min: -30, max: 30, step: 0.1, decimals: 1 },
-  { key: 'panZ', label: '水平平移 Z', unit: 'm', min: -30, max: 30, step: 0.1, decimals: 1 },
-  { key: 'fov', label: '视场角', unit: '°', min: 20, max: 80, step: 1, decimals: 0 },
-  { key: 'section', label: '剖开比例', unit: '%', min: 0, max: 100, step: 1, decimals: 0 }
-]
+const CoordinateEditor = defineComponent({
+  props: {
+    title: { type: String, required: true },
+    value: { type: Object, required: true }
+  },
+  emits: ['change'],
+  setup(props, { emit }) {
+    return () =>
+      h('div', { class: 'coordinate-editor' }, [
+        h('div', { class: 'coordinate-title' }, props.title),
+        h(
+          'div',
+          { class: 'coordinate-inputs' },
+          ['x', 'y', 'z'].map((axis) => {
+            const value = props.value[axis]
+            const range = Math.max(100, Math.ceil(Math.abs(value) / 100) * 100 + 100)
+            return h('label', { key: axis, class: 'coordinate-axis' }, [
+              h('span', { class: 'coordinate-axis-label' }, [
+                h('span', axis.toUpperCase()),
+                h('b', value.toFixed(2))
+              ]),
+              h('input', {
+                type: 'range',
+                min: -range,
+                max: range,
+                step: '0.1',
+                class: 'param-slider',
+                value,
+                onInput: (event) => emit('change', { axis, value: event })
+              })
+            ])
+          })
+        )
+      ])
+  }
+})
 
 const sceneRef = ref(null)
-const camera = reactive({
-  height: 1.65,
-  azimuth: 45,
-  distance: 30,
+const sceneState = reactive({
+  position: { x: 0, y: 0, z: 0 },
+  target: { x: 0, y: 0, z: 0 },
+  orbit: { theta: 0, phi: 0, radius: 0 },
   fov: 45,
-  section: 50,
-  panX: 0,
-  panZ: 0,
-  pitch: 0,
-  pos: { x: 0, y: 0, z: 0 },
-  target: { x: 0, y: 0, z: 0 }
+  near: 0.1,
+  far: 500,
+  sectionMode: 'follow-camera',
+  sectionRatio: 50,
+  orbitLimits: {
+    minDistance: 10,
+    maxDistance: 80,
+    minPolarAngle: 0,
+    maxPolarAngle: 180
+  },
+  meshes: []
 })
-const copied = ref('idle') // idle | ok | fail
+const copied = ref('idle')
+const selectedMeshCount = computed(() => sceneState.meshes.filter((mesh) => mesh.selected).length)
 const copyLabel = computed(() => {
-  if (copied.value === 'ok') return '✓ 已复制机位参数'
+  if (copied.value === 'ok') return '✓ 已复制场景参数'
   if (copied.value === 'fail') return '复制失败，请检查剪贴板权限'
-  return '复制机位参数'
+  return '复制场景参数'
 })
 
-const formatValue = (item) => `${camera[item.key].toFixed(item.decimals)}${item.unit}`
+const onSceneState = (state) => Object.assign(sceneState, state)
+const formatVector = (vector) =>
+  `(${vector.x.toFixed(2)}, ${vector.y.toFixed(2)}, ${vector.z.toFixed(2)})`
 
-const onCameraChange = (params) => Object.assign(camera, params)
-
-const onSliderInput = (key, event) => {
+const updateNumber = (key, event) => {
   const value = Number(event.target.value)
-  camera[key] = value
-  sceneRef.value?.setCameraParams({ [key]: value })
+  if (Number.isFinite(value)) sceneRef.value?.setSceneParams({ [key]: value })
 }
 
-const stepView = (direction) => sceneRef.value?.stepView(direction)
+const updateVector = (key, { axis, value: event }) => {
+  const value = Number(event.target.value)
+  if (!Number.isFinite(value)) return
+  sceneRef.value?.setSceneParams({ [key]: { ...sceneState[key], [axis]: value } })
+}
+
+const updateOrbit = (key, event) => {
+  const value = Number(event.target.value)
+  if (!Number.isFinite(value)) return
+  sceneRef.value?.setSceneParams({ orbit: { ...sceneState.orbit, [key]: value } })
+}
+
+const updateSectionMode = (event) => {
+  sceneRef.value?.setSceneParams({ sectionMode: event.target.value })
+}
+
+const toggleMesh = (id, event) => {
+  const selectedIds = sceneState.meshes
+    .filter((mesh) => (mesh.id === id ? event.target.checked : mesh.selected))
+    .map((mesh) => mesh.id)
+  sceneRef.value?.setSceneParams({ participatingMeshIds: selectedIds })
+}
+
 const resetView = () => sceneRef.value?.resetView()
 
-// 复制完整机位参数，便于调整好后固化到代码里
-const copyCameraParams = async () => {
+const copySceneParams = async () => {
   const params = {
-    position: [camera.pos.x, camera.pos.y, camera.pos.z],
-    target: [camera.target.x, camera.target.y, camera.target.z],
-    fov: camera.fov,
-    section: camera.section,
-    height: camera.height,
-    azimuth: camera.azimuth,
-    distance: camera.distance,
-    panX: camera.panX,
-    panZ: camera.panZ
+    position: sceneState.position,
+    target: sceneState.target,
+    orbit: sceneState.orbit,
+    fov: sceneState.fov,
+    near: sceneState.near,
+    far: sceneState.far,
+    orbitLimits: sceneState.orbitLimits,
+    sectionMode: sceneState.sectionMode,
+    sectionRatio: sceneState.sectionRatio,
+    participatingMeshes: sceneState.meshes
+      .filter((mesh) => mesh.selected)
+      .map(({ id, label }) => ({ id, label }))
   }
   try {
     await navigator.clipboard.writeText(JSON.stringify(params, null, 2))
     copied.value = 'ok'
   } catch (error) {
-    console.warn('复制机位参数失败', error)
+    console.warn('复制场景参数失败', error)
     copied.value = 'fail'
   }
   setTimeout(() => (copied.value = 'idle'), 1600)
@@ -119,24 +220,10 @@ const copyCameraParams = async () => {
 
 <style scoped>
 .app-container {
-  position: relative;
+  display: flex;
   width: 100vw;
   height: 100vh;
-}
-.tips-panel {
-  position: absolute;
-  top: 20px;
-  left: 20px;
-  z-index: 10;
-  background: rgba(0, 0, 0, 0.78);
-  color: #fff;
-  padding: 15px 22px;
-  border-radius: 8px;
-  font-family: sans-serif;
-  max-width: 320px;
-  border: 1px solid #3a3f46;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
-  pointer-events: none;
+  overflow: hidden;
 }
 h3 {
   margin: 0 0 6px;
@@ -144,119 +231,237 @@ h3 {
   font-size: 17px;
 }
 p {
-  font-size: 13px;
-  line-height: 1.6;
   margin: 6px 0;
   color: #c3c8cf;
-}
-p b {
-  color: #fff;
+  font-size: 13px;
+  line-height: 1.6;
 }
 .param-panel {
-  position: absolute;
-  top: 20px;
-  right: 20px;
-  z-index: 10;
-  width: 264px;
-  max-height: calc(100vh - 40px);
+  box-sizing: border-box;
+  flex: 0 0 330px;
+  height: 100%;
+  max-height: 100%;
   overflow-y: auto;
   padding: 16px 18px 18px;
-  border-radius: 10px;
-  background: rgba(18, 20, 24, 0.9);
-  border: 1px solid #3a3f46;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
-  font-family: sans-serif;
+  border-left: 1px solid #3a3f46;
+  background: #121418;
   color: #c3c8cf;
+  font-family: sans-serif;
 }
-.param-panel h3 {
-  margin: 0 0 12px;
-  font-size: 15px;
-  color: #42b883;
-}
-.live-info {
-  margin-bottom: 14px;
-  padding: 10px 12px;
-  border-radius: 6px;
-  background: rgba(66, 184, 131, 0.08);
-  border: 1px solid rgba(66, 184, 131, 0.25);
-}
-.live-title {
-  font-size: 12px;
-  color: #42b883;
-  margin-bottom: 6px;
-}
-.live-row {
-  display: flex;
-  justify-content: space-between;
-  font-size: 12px;
-  line-height: 1.7;
-  color: #8a929c;
-}
-.live-row b {
-  color: #fff;
-  font-variant-numeric: tabular-nums;
-}
-.param {
+.param-panel > h3 {
   margin-bottom: 12px;
+  font-size: 15px;
 }
-.param-head {
+.control-group {
+  margin-bottom: 12px;
+  padding: 10px;
+  border: 1px solid #30363e;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.02);
+}
+.control-group h4 {
+  margin: 0 0 9px;
+  color: #42b883;
+  font-size: 12px;
+  font-weight: 600;
+}
+.field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.field-grid label,
+.param-panel :deep(.coordinate-axis) {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+  color: #929aa5;
+  font-size: 11px;
+}
+.param-panel :deep(.coordinate-axis-label) {
   display: flex;
   justify-content: space-between;
-  font-size: 13px;
-  margin-bottom: 6px;
 }
-.param-head b {
+.param-panel :deep(.coordinate-axis-label b) {
   color: #fff;
-  font-weight: 600;
+  font-size: inherit;
   font-variant-numeric: tabular-nums;
 }
-.param input[type='range'] {
+.field-grid input,
+.select-field select {
+  box-sizing: border-box;
   width: 100%;
-  accent-color: #42b883;
+  min-width: 0;
+  padding: 6px 7px;
+  border: 1px solid #3a3f46;
+  border-radius: 4px;
+  outline: none;
+  background: #171a1f;
+  color: #f3f5f7;
+  font: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.field-grid input:focus,
+.select-field select:focus {
+  border-color: #42b883;
+}
+.param-panel :deep(.coordinate-editor) {
+  margin-bottom: 9px;
+}
+.param-panel :deep(.coordinate-title),
+.mesh-heading {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 5px;
+  color: #929aa5;
+  font-size: 11px;
+}
+.param-panel :deep(.coordinate-inputs) {
+  display: grid;
+  gap: 7px;
+}
+.orbit-slider-list {
+  display: grid;
+  gap: 9px;
+}
+.param-panel :deep(.param-slider) {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  appearance: none;
+  background: transparent;
   cursor: pointer;
 }
-.step-buttons {
+.param-panel :deep(.param-slider::-webkit-slider-runnable-track) {
+  height: 4px;
+  border-radius: 2px;
+  background: #3a3f46;
+}
+.param-panel :deep(.param-slider::-moz-range-track) {
+  height: 4px;
+  border-radius: 2px;
+  background: #3a3f46;
+}
+.param-panel :deep(.param-slider::-webkit-slider-thumb) {
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  appearance: none;
+  border: 0;
+  border-radius: 50%;
+  background: #42b883;
+}
+.param-panel :deep(.param-slider::-moz-range-thumb) {
+  width: 12px;
+  height: 12px;
+  border: 0;
+  border-radius: 50%;
+  background: #42b883;
+}
+.coordinate-readout {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin-top: 16px;
+  gap: 4px;
+  margin-top: 9px;
+  color: #929aa5;
+  font-size: 11px;
 }
-.step-buttons button,
-.reset,
-.copy {
+.coordinate-readout b {
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+}
+.range-field {
+  display: block;
+  margin: 10px 0;
+  font-size: 12px;
+}
+.range-field > span {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
+.range-field b,
+.mesh-heading span:last-child {
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+}
+.range-field input:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+.select-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11px;
+}
+.mesh-heading {
+  margin: 12px 0 6px;
+}
+.mesh-list {
+  max-height: 150px;
+  overflow-y: auto;
+  border: 1px solid #30363e;
+  border-radius: 4px;
+}
+.mesh-option {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  font-size: 11px;
+}
+.mesh-option + .mesh-option {
+  border-top: 1px solid #292e35;
+}
+.mesh-option input {
+  accent-color: #42b883;
+}
+.mesh-option span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.empty-list {
+  color: #89919b;
+  font-size: 11px;
+}
+.actions {
+  display: grid;
+  gap: 8px;
+}
+.actions button {
   width: 100%;
   padding: 9px 0;
-  font-size: 13px;
+  border: 1px solid #3a3f46;
   border-radius: 6px;
-  cursor: pointer;
   background: #232830;
   color: #c3c8cf;
-  border: 1px solid #3a3f46;
+  cursor: pointer;
+  font-size: 12px;
   transition: all 0.2s;
 }
-.step-buttons button:hover {
-  color: #fff;
-  border-color: #42b883;
-}
-.reset {
-  margin-top: 10px;
-  padding: 10px 0;
-  color: #ffd166;
+.actions .reset {
   border-color: #5d5230;
+  color: #ffd166;
 }
-.reset:hover {
-  color: #14161a;
-  background: #ffd166;
+.actions .reset:hover {
   border-color: #ffd166;
-}
-.copy {
-  margin-top: 8px;
-  color: #42b883;
-  border-color: #2f5c46;
-}
-.copy:hover {
+  background: #ffd166;
   color: #14161a;
-  background: #42b883;
+}
+.actions .copy {
+  border-color: #2f5c46;
+  color: #42b883;
+}
+.actions .copy:hover {
   border-color: #42b883;
+  background: #42b883;
+  color: #14161a;
 }
 </style>

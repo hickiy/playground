@@ -9,53 +9,61 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import TWEEN from '@tweenjs/tween.js'
 
-const EYE_HEIGHT = 1.65 // 人眼高度（米）
-const DEFAULT_AZIMUTH = 45 // 默认机位：东南 45°
+const DEFAULT_AZIMUTH = -22
+const DEFAULT_POLAR_ANGLE = 60
 const DEFAULT_FOV = 45
+const DEFAULT_NEAR = 0.2
+const DEFAULT_FAR = 500
 const MIN_DISTANCE = 10
 const MAX_DISTANCE = 80
-const MIN_HEIGHT = 0.5
-const MAX_HEIGHT = 40
 const MIN_FOV = 20
 const MAX_FOV = 80
-const MAX_PAN = 30 // 水平平移范围（米）
+const MIN_NEAR = 0.01
+const MIN_FAR_GAP = 0.01
+const MIN_POLAR_GAP = 0.5
+const WORLD_ORIGIN = new THREE.Vector3(2, 2, 0)
 
-const emit = defineEmits(['camera-change'])
+const emit = defineEmits(['scene-state'])
 const sceneContainer = ref(null)
-// 半剖裁切面：法线指向楼体内部，切掉朝向相机的一半
 const sectionPlane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0)
 const sectionPlanes = [sectionPlane]
-const cameraTarget = new THREE.Vector3()
-const cameraParams = {
-  height: EYE_HEIGHT,
-  azimuth: DEFAULT_AZIMUTH,
-  distance: 30,
-  fov: DEFAULT_FOV,
-  section: 50, // 剖开比例（%）：50 穿过楼体中心
-  panX: 0, // 水平平移：相对楼体中心的 X 偏移
-  panZ: 0 // 水平平移：相对楼体中心的 Z 偏移
-}
 const site = {
-  center: new THREE.Vector3(),
+  modelCenter: new THREE.Vector3(),
   size: new THREE.Vector3(),
-  floorY: 0,
   ready: false
 }
+const sceneMeshes = []
+const defaultSectionMeshIds = new Set()
+const sectionMeshIds = new Set()
+const originalMaterialSettings = new WeakMap()
+let meshStateCache = []
+const orbitLimits = {
+  minDistance: MIN_DISTANCE,
+  maxDistance: MAX_DISTANCE,
+  minPolarAngle: 0,
+  maxPolarAngle: Math.PI
+}
 
-let scene, camera, renderer, controls, gridHelper, animationFrameId
+let scene, camera, renderer, controls, animationFrameId
+let resizeObserver
+let sectionMode = 'follow-camera'
+let sectionRatio = 50
+let fixedSectionPlane = null
 let lastEmitTime = 0
 let lastEmitted = ''
+let meshStateDirty = true
 
 onMounted(() => {
   initThree()
+  resizeObserver = new ResizeObserver(onContainerResize)
+  resizeObserver.observe(sceneContainer.value)
   loadModel()
-  window.addEventListener('resize', onWindowResize)
   animate()
 })
 
 onUnmounted(() => {
   cancelAnimationFrame(animationFrameId)
-  window.removeEventListener('resize', onWindowResize)
+  resizeObserver?.disconnect()
   if (renderer) {
     renderer.domElement.removeEventListener('wheel', onWheel)
     renderer.dispose()
@@ -67,25 +75,34 @@ const initThree = () => {
   scene = new THREE.Scene()
   scene.background = new THREE.Color(0x14161a)
 
-  camera = new THREE.PerspectiveCamera(DEFAULT_FOV, window.innerWidth / window.innerHeight, 0.1, 500)
-  camera.position.set(30, 20, 30)
+  const width = sceneContainer.value.clientWidth
+  const height = sceneContainer.value.clientHeight
+  camera = new THREE.PerspectiveCamera(
+    DEFAULT_FOV,
+    width / height,
+    DEFAULT_NEAR,
+    DEFAULT_FAR
+  )
 
   renderer = new THREE.WebGLRenderer({ antialias: true })
   renderer.setPixelRatio(window.devicePixelRatio)
-  renderer.setSize(window.innerWidth, window.innerHeight)
+  renderer.setSize(width, height)
   renderer.localClippingEnabled = true
   renderer.domElement.addEventListener('wheel', onWheel, { passive: false })
   sceneContainer.value.appendChild(renderer.domElement)
 
-  // 左键环视（可上下俯仰），右键水平平移，滚轮缩放
   controls = new OrbitControls(camera, renderer.domElement)
   controls.enableDamping = true
   controls.dampingFactor = 0.06
   controls.enableRotate = true
   controls.enableZoom = false
   controls.enablePan = true
-  controls.screenSpacePanning = false // 平移只在水平面内移动，机位高度不受影响
+  controls.screenSpacePanning = false
   controls.panSpeed = 0.6
+  controls.minDistance = orbitLimits.minDistance
+  controls.maxDistance = orbitLimits.maxDistance
+  controls.minPolarAngle = orbitLimits.minPolarAngle
+  controls.maxPolarAngle = orbitLimits.maxPolarAngle
   controls.mouseButtons = {
     LEFT: THREE.MOUSE.ROTATE,
     MIDDLE: THREE.MOUSE.DOLLY,
@@ -127,31 +144,57 @@ const loadModel = () => {
   )
 }
 
-// 楼体外壳：JYJLJ_* 为建筑构件，JYJLJ_SB_* 为室内设备
 const isShellMesh = (mesh) =>
   mesh.name.startsWith('JYJLJ') && !mesh.name.startsWith('JYJLJ_SB')
 
-// 给朝相机一侧的墙体 / 屋顶挂上裁切面；只保留地面薄层，避免设备悬空
-const enableSection = (model) => {
-  model.traverse((child) => {
-    if (!child.isMesh || !isShellMesh(child)) return
-
-    const height = new THREE.Box3().setFromObject(child).getSize(new THREE.Vector3()).y
-    if (height < 0.3) return
-
-    const materials = Array.isArray(child.material) ? child.material : [child.material]
-    materials.forEach((mat) => {
-      mat.clippingPlanes = sectionPlanes
-      mat.clipShadows = true
-      mat.side = THREE.DoubleSide // 剖开后仍能看到远侧墙体内表面
-      mat.needsUpdate = true
-    })
+const applyMeshClipping = (mesh, enabled) => {
+  const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+  materials.forEach((material) => {
+    if (!originalMaterialSettings.has(material)) {
+      originalMaterialSettings.set(material, {
+        clippingPlanes: material.clippingPlanes,
+        clipShadows: material.clipShadows,
+        side: material.side
+      })
+    }
+    const original = originalMaterialSettings.get(material)
+    material.clippingPlanes = enabled ? sectionPlanes : original.clippingPlanes
+    material.clipShadows = enabled ? true : original.clipShadows
+    material.side = enabled ? THREE.DoubleSide : original.side
+    material.needsUpdate = true
   })
+}
+
+const enableSection = (model) => {
+  const nameCounts = new Map()
+  let meshIndex = 0
+
+  model.traverse((child) => {
+    if (!child.isMesh) return
+
+    meshIndex += 1
+    child.material = Array.isArray(child.material)
+      ? child.material.map((material) => material.clone())
+      : child.material.clone()
+    const height = new THREE.Box3().setFromObject(child).getSize(new THREE.Vector3()).y
+    const defaultEnabled = isShellMesh(child) && height >= 0.3
+    const baseName = child.name.trim() || `Mesh ${meshIndex}`
+    const count = (nameCounts.get(baseName) || 0) + 1
+    nameCounts.set(baseName, count)
+    const label = count === 1 ? baseName : `${baseName} (${count})`
+
+    sceneMeshes.push({ id: child.uuid, label, mesh: child })
+    if (defaultEnabled) defaultSectionMeshIds.add(child.uuid)
+  })
+
+  sectionMeshIds.clear()
+  defaultSectionMeshIds.forEach((id) => sectionMeshIds.add(id))
+  sceneMeshes.forEach(({ id, mesh }) => applyMeshClipping(mesh, sectionMeshIds.has(id)))
+  refreshMeshState()
 }
 
 const createMockScene = () => {
   const group = new THREE.Group()
-
   const shell = new THREE.Mesh(
     new THREE.BoxGeometry(30, 7.3, 20),
     new THREE.MeshStandardMaterial({ color: 0x9aa4b2, roughness: 0.8, metalness: 0.05 })
@@ -163,7 +206,11 @@ const createMockScene = () => {
   for (let i = 0; i < 12; i++) {
     const device = new THREE.Mesh(
       new THREE.CylinderGeometry(0.5, 0.5, 1.6, 16),
-      new THREE.MeshStandardMaterial({ color: colors[i % colors.length], roughness: 0.4, metalness: 0.6 })
+      new THREE.MeshStandardMaterial({
+        color: colors[i % colors.length],
+        roughness: 0.4,
+        metalness: 0.6
+      })
     )
     device.name = `JYJLJ_SB_${String(i + 1).padStart(2, '0')}`
     device.position.set((Math.random() - 0.5) * 22, -1.6, (Math.random() - 0.5) * 14)
@@ -176,255 +223,301 @@ const createMockScene = () => {
 const fitScene = (object) => {
   const box = new THREE.Box3().setFromObject(object)
   box.getSize(site.size)
-  box.getCenter(site.center)
-  site.floorY = box.min.y
+  box.getCenter(site.modelCenter)
   site.ready = true
 
-  cameraTarget.set(site.center.x, site.floorY, site.center.z)
-  controls.target.copy(cameraTarget)
-
-  if (gridHelper) {
-    scene.remove(gridHelper)
-    gridHelper.geometry.dispose()
-  }
-  gridHelper = new THREE.GridHelper(Math.max(site.size.x, site.size.z) * 1.5, 24, 0x3a424d, 0x262b33)
-  gridHelper.position.set(site.center.x, site.floorY, site.center.z)
-  scene.add(gridHelper)
+  controls.target.copy(WORLD_ORIGIN)
 }
 
-// 距离由建筑对角线决定，保证整个平面刚好收进画面
 const fitDistance = (fov = DEFAULT_FOV) => {
   const halfDiagonal = Math.hypot(site.size.x, site.size.z) / 2
-  const vFov = THREE.MathUtils.degToRad(fov)
-  const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect)
-  return THREE.MathUtils.clamp((halfDiagonal / Math.tan(hFov / 2)) * 1.08, MIN_DISTANCE, MAX_DISTANCE)
+  const verticalFov = THREE.MathUtils.degToRad(fov)
+  const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * camera.aspect)
+  return THREE.MathUtils.clamp(
+    (halfDiagonal / Math.tan(horizontalFov / 2)) * 1.08,
+    MIN_DISTANCE,
+    MAX_DISTANCE
+  )
 }
 
-// 由参数驱动相机：目标点可在水平面内平移，高度 / 方位 / 距离 / 视场角独立可调
-const applyCamera = () => {
-  if (!site.ready) return
-  const azimuth = THREE.MathUtils.degToRad(cameraParams.azimuth)
-
-  cameraTarget.set(site.center.x + cameraParams.panX, site.floorY, site.center.z + cameraParams.panZ)
-  camera.position.set(
-    cameraTarget.x + Math.sin(azimuth) * cameraParams.distance,
-    cameraTarget.y + cameraParams.height,
-    cameraTarget.z + Math.cos(azimuth) * cameraParams.distance
+const setCameraOrbit = ({ theta, phi, radius }) => {
+  const spherical = new THREE.Spherical(
+    THREE.MathUtils.clamp(radius, orbitLimits.minDistance, orbitLimits.maxDistance),
+    THREE.MathUtils.clamp(
+      THREE.MathUtils.degToRad(phi),
+      orbitLimits.minPolarAngle,
+      orbitLimits.maxPolarAngle
+    ),
+    THREE.MathUtils.degToRad(theta)
   )
-  camera.fov = cameraParams.fov
-  camera.updateProjectionMatrix()
-
-  controls.target.copy(cameraTarget)
-  // 俯仰范围由「机位高度」上下限换算，上下旋转时高度仍落在有效区间内
-  controls.minPolarAngle = Math.atan2(cameraParams.distance, MAX_HEIGHT)
-  controls.maxPolarAngle = Math.atan2(cameraParams.distance, MIN_HEIGHT)
+  camera.position.copy(controls.target).add(new THREE.Vector3().setFromSpherical(spherical))
   controls.update()
+}
+
+const readOrbit = () => {
+  const spherical = new THREE.Spherical().setFromVector3(
+    camera.position.clone().sub(controls.target)
+  )
+  return {
+    theta: +THREE.MathUtils.radToDeg(spherical.theta).toFixed(1),
+    phi: +THREE.MathUtils.radToDeg(spherical.phi).toFixed(1),
+    radius: +spherical.radius.toFixed(2)
+  }
 }
 
 const resetView = (animated = true) => {
   if (!site.ready) return
-  const target = {
-    height: EYE_HEIGHT,
-    azimuth: DEFAULT_AZIMUTH,
-    distance: fitDistance(),
-    fov: DEFAULT_FOV,
-    section: 50,
-    panX: 0,
-    panZ: 0
+  TWEEN.removeAll()
+  const destinationTarget = WORLD_ORIGIN.clone()
+  orbitLimits.minDistance = MIN_DISTANCE
+  orbitLimits.maxDistance = MAX_DISTANCE
+  orbitLimits.minPolarAngle = 0
+  orbitLimits.maxPolarAngle = Math.PI
+  controls.minDistance = orbitLimits.minDistance
+  controls.maxDistance = orbitLimits.maxDistance
+  controls.minPolarAngle = orbitLimits.minPolarAngle
+  controls.maxPolarAngle = orbitLimits.maxPolarAngle
+  camera.fov = DEFAULT_FOV
+  camera.near = DEFAULT_NEAR
+  camera.far = DEFAULT_FAR
+  camera.updateProjectionMatrix()
+  sectionRatio = 50
+  sectionMode = 'follow-camera'
+  fixedSectionPlane = null
+  sectionMeshIds.clear()
+  defaultSectionMeshIds.forEach((id) => sectionMeshIds.add(id))
+  sceneMeshes.forEach(({ id, mesh }) => applyMeshClipping(mesh, sectionMeshIds.has(id)))
+  refreshMeshState()
+
+  const distance = fitDistance()
+  const destinationPosition = destinationTarget
+    .clone()
+    .add(
+      new THREE.Vector3().setFromSpherical(
+        new THREE.Spherical(
+          distance,
+          THREE.MathUtils.degToRad(DEFAULT_POLAR_ANGLE),
+          THREE.MathUtils.degToRad(DEFAULT_AZIMUTH)
+        )
+      )
+    )
+  const from = {
+    position: camera.position.clone(),
+    target: controls.target.clone(),
+    fov: camera.fov,
+    near: camera.near,
+    far: camera.far,
+    sectionRatio
   }
+  const applyProgress = (progress) => {
+    camera.position.lerpVectors(from.position, destinationPosition, progress)
+    controls.target.lerpVectors(from.target, destinationTarget, progress)
+    camera.fov = THREE.MathUtils.lerp(from.fov, DEFAULT_FOV, progress)
+    camera.near = THREE.MathUtils.lerp(from.near, DEFAULT_NEAR, progress)
+    camera.far = THREE.MathUtils.lerp(from.far, DEFAULT_FAR, progress)
+    sectionRatio = THREE.MathUtils.lerp(from.sectionRatio, 50, progress)
+    camera.updateProjectionMatrix()
+    controls.update()
+    updateSectionPlane()
+    emitSceneState()
+  }
+
   if (animated) {
-    tweenCameraParams(target, 700)
+    const state = { progress: 0 }
+    new TWEEN.Tween(state, TWEEN)
+      .to({ progress: 1 }, 700)
+      .easing(TWEEN.Easing.Cubic.InOut)
+      .onUpdate(() => applyProgress(state.progress))
+      .start()
   } else {
-    Object.assign(cameraParams, target)
-    applyCamera()
-    emitCameraParams()
+    applyProgress(1)
   }
 }
 
-// 参数级补间：高度、方位、距离、视场角同时平滑过渡
-const tweenCameraParams = (target, duration = 600) => {
-  TWEEN.removeAll()
-  const from = { ...cameraParams }
-  const deltaAzimuth = ((target.azimuth - from.azimuth + 540) % 360) - 180
-  const state = { t: 0 }
+const setOrbitLimits = (limits) => {
+  const minDistance = Math.max(0.1, Number(limits.minDistance) || 0.1)
+  orbitLimits.minDistance = minDistance
+  orbitLimits.maxDistance = Math.max(minDistance + 0.1, Number(limits.maxDistance) || minDistance + 0.1)
 
-  new TWEEN.Tween(state, TWEEN)
-    .to({ t: 1 }, duration)
-    .easing(TWEEN.Easing.Cubic.InOut)
-    .onUpdate(() => {
-      const t = state.t
-      cameraParams.height = THREE.MathUtils.lerp(from.height, target.height, t)
-      cameraParams.distance = THREE.MathUtils.lerp(from.distance, target.distance, t)
-      cameraParams.fov = THREE.MathUtils.lerp(from.fov, target.fov, t)
-      cameraParams.azimuth = (from.azimuth + deltaAzimuth * t + 360) % 360
-      cameraParams.section = THREE.MathUtils.lerp(from.section, target.section, t)
-      cameraParams.panX = THREE.MathUtils.lerp(from.panX, target.panX, t)
-      cameraParams.panZ = THREE.MathUtils.lerp(from.panZ, target.panZ, t)
-      applyCamera()
-    })
-    .start()
-}
-
-// 上一视角 / 下一视角：方位角按 90° 步进
-const stepView = (direction) => {
-  if (!site.ready) return
-  tweenCameraParams(
-    { ...cameraParams, azimuth: (cameraParams.azimuth + direction * 90 + 360) % 360 },
-    600
+  const minPolarAngle = THREE.MathUtils.clamp(
+    THREE.MathUtils.degToRad(Number(limits.minPolarAngle) || 0),
+    0,
+    Math.PI - THREE.MathUtils.degToRad(MIN_POLAR_GAP)
   )
+  orbitLimits.minPolarAngle = minPolarAngle
+  orbitLimits.maxPolarAngle = Math.max(
+    minPolarAngle + THREE.MathUtils.degToRad(MIN_POLAR_GAP),
+    THREE.MathUtils.clamp(
+      THREE.MathUtils.degToRad(Number(limits.maxPolarAngle) || 180),
+      0,
+      Math.PI
+    )
+  )
+  orbitLimits.maxPolarAngle = Math.min(orbitLimits.maxPolarAngle, Math.PI)
+
+  controls.minDistance = orbitLimits.minDistance
+  controls.maxDistance = orbitLimits.maxDistance
+  controls.minPolarAngle = orbitLimits.minPolarAngle
+  controls.maxPolarAngle = orbitLimits.maxPolarAngle
 }
 
-// 面板修改参数：立即生效
-const setCameraParams = (partial) => {
+const setSceneParams = (partial) => {
   TWEEN.removeAll()
-  if (partial.height !== undefined) {
-    cameraParams.height = THREE.MathUtils.clamp(partial.height, MIN_HEIGHT, MAX_HEIGHT)
+
+  if (partial.orbitLimits) setOrbitLimits(partial.orbitLimits)
+  if (partial.target) {
+    controls.target.set(partial.target.x, partial.target.y, partial.target.z)
   }
-  if (partial.distance !== undefined) {
-    cameraParams.distance = THREE.MathUtils.clamp(partial.distance, MIN_DISTANCE, MAX_DISTANCE)
+  if (partial.position) {
+    camera.position.set(partial.position.x, partial.position.y, partial.position.z)
   }
-  if (partial.azimuth !== undefined) {
-    cameraParams.azimuth = ((partial.azimuth % 360) + 360) % 360
-  }
+  if (partial.orbit) setCameraOrbit(partial.orbit)
+
   if (partial.fov !== undefined) {
-    cameraParams.fov = THREE.MathUtils.clamp(partial.fov, MIN_FOV, MAX_FOV)
+    camera.fov = THREE.MathUtils.clamp(Number(partial.fov), MIN_FOV, MAX_FOV)
   }
-  if (partial.section !== undefined) {
-    cameraParams.section = THREE.MathUtils.clamp(partial.section, 0, 100)
+  if (partial.near !== undefined || partial.far !== undefined) {
+    const near = Math.max(MIN_NEAR, Number(partial.near ?? camera.near))
+    const far = Math.max(near + MIN_FAR_GAP, Number(partial.far ?? camera.far))
+    camera.near = near
+    camera.far = far
   }
-  if (partial.panX !== undefined) {
-    cameraParams.panX = THREE.MathUtils.clamp(partial.panX, -MAX_PAN, MAX_PAN)
+  camera.updateProjectionMatrix()
+
+  if (partial.sectionMode && partial.sectionMode !== sectionMode) {
+    if (partial.sectionMode === 'fixed') {
+      updateSectionPlane()
+      fixedSectionPlane = sectionPlane.clone()
+    } else {
+      fixedSectionPlane = null
+    }
+    sectionMode = partial.sectionMode
   }
-  if (partial.panZ !== undefined) {
-    cameraParams.panZ = THREE.MathUtils.clamp(partial.panZ, -MAX_PAN, MAX_PAN)
+  if (partial.sectionRatio !== undefined) {
+    sectionRatio = THREE.MathUtils.clamp(Number(partial.sectionRatio), 0, 100)
   }
-  applyCamera()
-  emitCameraParams()
+  if (partial.participatingMeshIds) {
+    const selectedIds = new Set(partial.participatingMeshIds)
+    sectionMeshIds.clear()
+    selectedIds.forEach((id) => {
+      if (sceneMeshes.some((entry) => entry.id === id)) sectionMeshIds.add(id)
+    })
+    sceneMeshes.forEach(({ id, mesh }) => applyMeshClipping(mesh, sectionMeshIds.has(id)))
+    refreshMeshState()
+  }
+
+  controls.update()
+  updateSectionPlane()
+  emitSceneState()
 }
 
-// 滚轮缩放只改水平距离，保持机位高度不变
 const onWheel = (event) => {
   event.preventDefault()
-  TWEEN.removeAll()
-  const factor = Math.exp(event.deltaY * 0.0012)
-  cameraParams.distance = THREE.MathUtils.clamp(
-    cameraParams.distance * factor,
-    MIN_DISTANCE,
-    MAX_DISTANCE
+  const orbit = readOrbit()
+  const radius = THREE.MathUtils.clamp(
+    orbit.radius * Math.exp(event.deltaY * 0.0012),
+    orbitLimits.minDistance,
+    orbitLimits.maxDistance
   )
-  applyCamera()
-  emitCameraParams()
+  setCameraOrbit({ ...orbit, radius })
+  emitSceneState()
 }
 
-// 平移范围限制在楼体附近，避免把机位拖飞
-const clampPan = () => {
+const emitSceneState = () => {
   if (!site.ready) return
-  const x = THREE.MathUtils.clamp(controls.target.x, site.center.x - MAX_PAN, site.center.x + MAX_PAN)
-  const z = THREE.MathUtils.clamp(controls.target.z, site.center.z - MAX_PAN, site.center.z + MAX_PAN)
-  const dx = x - controls.target.x
-  const dz = z - controls.target.z
-  if (dx === 0 && dz === 0) return
-
-  controls.target.x = x
-  controls.target.z = z
-  camera.position.x += dx
-  camera.position.z += dz
-}
-
-// 把相机实际状态同步回参数面板（拖动环视 / 平移时实时显示）
-const syncCameraParams = () => {
-  if (!site.ready) return
-  cameraParams.panX = controls.target.x - site.center.x
-  cameraParams.panZ = controls.target.z - site.center.z
-  cameraTarget.set(controls.target.x, site.floorY, controls.target.z)
-
-  const offsetX = camera.position.x - controls.target.x
-  const offsetY = camera.position.y - controls.target.y
-  const offsetZ = camera.position.z - controls.target.z
-  const horizontal = Math.hypot(offsetX, offsetZ)
-  if (horizontal < 0.01) return
-
-  cameraParams.height = offsetY
-  cameraParams.distance = horizontal
-  cameraParams.azimuth = (THREE.MathUtils.radToDeg(Math.atan2(offsetX, offsetZ)) + 360) % 360
-}
-
-const emitCameraParams = () => {
-  const pitch = THREE.MathUtils.radToDeg(Math.atan2(cameraParams.height, cameraParams.distance))
+  const orbit = readOrbit()
   const payload = {
-    height: +cameraParams.height.toFixed(2),
-    azimuth: +cameraParams.azimuth.toFixed(1),
-    distance: +cameraParams.distance.toFixed(1),
-    fov: +cameraParams.fov.toFixed(1),
-    section: cameraParams.section,
-    panX: +cameraParams.panX.toFixed(2),
-    panZ: +cameraParams.panZ.toFixed(2),
-    pitch: +pitch.toFixed(1),
-    // 相机实时世界坐标
-    pos: {
+    position: {
       x: +camera.position.x.toFixed(2),
       y: +camera.position.y.toFixed(2),
       z: +camera.position.z.toFixed(2)
     },
-    // 观察目标点实时坐标
     target: {
-      x: +cameraTarget.x.toFixed(2),
-      y: +cameraTarget.y.toFixed(2),
-      z: +cameraTarget.z.toFixed(2)
-    }
+      x: +controls.target.x.toFixed(2),
+      y: +controls.target.y.toFixed(2),
+      z: +controls.target.z.toFixed(2)
+    },
+    orbit,
+    fov: +camera.fov.toFixed(1),
+    near: +camera.near.toFixed(2),
+    far: +camera.far.toFixed(1),
+    sectionMode,
+    sectionRatio,
+    orbitLimits: {
+      minDistance: +orbitLimits.minDistance.toFixed(2),
+      maxDistance: +orbitLimits.maxDistance.toFixed(2),
+      minPolarAngle: +THREE.MathUtils.radToDeg(orbitLimits.minPolarAngle).toFixed(1),
+      maxPolarAngle: +THREE.MathUtils.radToDeg(orbitLimits.maxPolarAngle).toFixed(1)
+    },
+    meshes: meshStateCache
   }
-  const key = JSON.stringify(payload)
-  if (key === lastEmitted) return
+  const key = JSON.stringify({ ...payload, meshes: undefined })
+  if (key === lastEmitted && !meshStateDirty) return
   lastEmitted = key
-  emit('camera-change', payload)
+  meshStateDirty = false
+  emit('scene-state', payload)
 }
 
-// 剖切面随相机方位实时更新：法线指向楼体内部，
-// 按剖开比例沿法线偏移（50% 穿过中心，0% 贴近相机，100% 切到远侧边缘）
+const refreshMeshState = () => {
+  meshStateCache = sceneMeshes.map(({ id, label }) => ({
+    id,
+    label,
+    selected: sectionMeshIds.has(id)
+  }))
+  meshStateDirty = true
+}
+
 const updateSectionPlane = () => {
   if (!site.ready) return
-  const dx = site.center.x - camera.position.x
-  const dz = site.center.z - camera.position.z
+  if (sectionMode === 'fixed' && fixedSectionPlane) {
+    sectionPlane.copy(fixedSectionPlane)
+    return
+  }
+
+  const dx = site.modelCenter.x - camera.position.x
+  const dz = site.modelCenter.z - camera.position.z
   const length = Math.hypot(dx, dz)
   if (length < 0.5) return
+  sectionPlane.normal.set(dx / length, 0, dz / length)
 
-  const nx = dx / length
-  const nz = dz / length
-  sectionPlane.normal.set(nx, 0, nz)
-
-  // 楼体沿法线方向的投影深度（AABB 近似）
+  const nx = sectionPlane.normal.x
+  const nz = sectionPlane.normal.z
   const depth = Math.abs(site.size.x * nx) + Math.abs(site.size.z * nz)
-  // 相机一侧边缘到中心为 depth/2，比例越大切得越深
-  const offset = (cameraParams.section / 100 - 0.5) * depth
-  sectionPlane.constant = -(nx * site.center.x + nz * site.center.z) - offset
+  const offset = (sectionRatio / 100 - 0.5) * depth
+  sectionPlane.constant = -(nx * site.modelCenter.x + nz * site.modelCenter.z) - offset
 }
 
-const onWindowResize = () => {
-  camera.aspect = window.innerWidth / window.innerHeight
+const onContainerResize = () => {
+  const width = sceneContainer.value.clientWidth
+  const height = sceneContainer.value.clientHeight
+  if (!width || !height) return
+
+  camera.aspect = width / height
   camera.updateProjectionMatrix()
-  renderer.setSize(window.innerWidth, window.innerHeight)
+  renderer.setSize(width, height)
 }
 
 const animate = (time = 0) => {
   animationFrameId = requestAnimationFrame(animate)
   TWEEN.update()
   controls.update()
-  clampPan()
-  syncCameraParams()
   updateSectionPlane()
   if (time - lastEmitTime > 100) {
     lastEmitTime = time
-    emitCameraParams()
+    emitSceneState()
   }
   renderer.render(scene, camera)
 }
 
-defineExpose({ resetView, stepView, setCameraParams })
+defineExpose({ resetView, setSceneParams })
 </script>
 
 <style scoped>
 .scene-container {
-  width: 100%;
+  flex: 1 1 0;
+  min-width: 0;
+  width: 0;
   height: 100%;
+  overflow: hidden;
 }
 </style>
