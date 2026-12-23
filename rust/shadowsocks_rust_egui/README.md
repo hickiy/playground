@@ -46,7 +46,7 @@
 - `keyring`：Windows 凭据管理器。
 - `winreg` + `windows-sys`：WinINet 系统代理与单实例。
 - `aws-lc-sys` 启用 `prebuilt-nasm`：Windows 构建不要求本机安装 NASM。
-- `.cargo/config.toml` 对 `x86_64-pc-windows-msvc` 启用 `+crt-static`，发布 exe 不依赖 VC++ 运行库（`VCRUNTIME140.dll`）。
+- `.cargo/config.toml` 对 `x86_64-pc-windows-msvc` 启用 `-crt-static`，发布 exe 动态链接 MSVC CRT；运行发布版需要安装 Microsoft Visual C++ 2015–2022 Redistributable x64。
 - `apps/desktop/build.rs` + `winresource`：将图标与文件版本信息写入 exe。
 
 ## 目录结构
@@ -66,6 +66,7 @@ docs/              规划文档
 
 - Windows 10/11 x64
 - Rust 1.95 或更新版本（MSVC 工具链）
+- 运行发布版需要 Microsoft Visual C++ 2015–2022 Redistributable x64
 
 ```powershell
 # 开发构建

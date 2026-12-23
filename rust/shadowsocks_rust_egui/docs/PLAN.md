@@ -630,7 +630,7 @@ v0.1 已按本规划落地，工作区版本为 `0.1.0`。主要实现与 M0 结
 - 上游本地服务：`shadowsocks-service 1.25.0` 的 `local::Server::new` 在构建时即绑定监听端口，`Server::run` 运行后可通过中止任务释放端口。v0.1 直接嵌入进程内，不启动 `sslocal` 子进程。
 - 上游 feature：`local-http` 在 1.25.0 下需要配套启用 `local-http-rustls`（或 native-tls）才能编译，实际启用 `local`、`local-http`、`local-http-rustls`、`aead-cipher`、`aead-cipher-2022`。
 - Windows 构建：`shadowsocks-crypto` 通过 `aws-lc-sys` 编译；对其启用 `prebuilt-nasm` feature，使用随 crate 提供的 NASM 目标文件，构建机无需安装 NASM。
-- Windows 运行时：`.cargo/config.toml` 对 `x86_64-pc-windows-msvc` 启用 `+crt-static`，发布 exe 静态链接 CRT，不依赖 `VCRUNTIME140.dll`。
+- Windows 运行时：`.cargo/config.toml` 对 `x86_64-pc-windows-msvc` 启用 `-crt-static`，发布 exe 动态链接 MSVC CRT；运行发布版需要 Microsoft Visual C++ 2015–2022 Redistributable x64。
 - Windows 资源：`apps/desktop/build.rs` 使用 `winresource` 写入多分辨率图标与 `0.1.0` 版本信息。
 - GUI：`eframe 0.38.1`，选用 `glow` 渲染器；禁用系统字体按需加载，改为内置 Noto Sans SC（OFL 1.1）并在启动时注册到 egui 字体族；强制深色主题。
 - 托盘：`tray-icon 0.28.0` 在 eframe 事件循环线程创建，`App::logic` 轮询托盘/菜单事件。
