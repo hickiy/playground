@@ -1,8 +1,29 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, FixedOffset, Utc};
 use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::{
+    filter::LevelFilter,
+    fmt::{format::Writer, time::FormatTime},
+};
+
+const UTC_PLUS_8_OFFSET_SECONDS: i32 = 8 * 60 * 60;
+
+struct UtcPlus8Timer;
+
+impl FormatTime for UtcPlus8Timer {
+    fn format_time(&self, writer: &mut Writer<'_>) -> std::fmt::Result {
+        write!(writer, "{}", format_utc_plus_8(Utc::now()))
+    }
+}
+
+fn format_utc_plus_8(now: DateTime<Utc>) -> String {
+    let offset = FixedOffset::east_opt(UTC_PLUS_8_OFFSET_SECONDS).expect("UTC+8 offset is valid");
+    now.with_timezone(&offset)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
 
 pub struct LogGuard {
     _guard: WorkerGuard,
@@ -28,6 +49,7 @@ pub fn init_logging(log_dir: &Path) -> Result<LogGuard> {
         .with_max_level(LevelFilter::INFO)
         .with_ansi(false)
         .with_target(false)
+        .with_timer(UtcPlus8Timer)
         .with_writer(non_blocking)
         .try_init()
         .map_err(|err| anyhow::anyhow!("初始化日志失败: {err}"))?;
@@ -81,5 +103,18 @@ pub fn open_directory(path: &Path) {
 
     if let Err(err) = result {
         tracing::warn!("打开目录失败 ({}): {err}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    #[test]
+    fn formats_log_timestamps_in_utc_plus_8() {
+        let utc = Utc.with_ymd_and_hms(2026, 12, 23, 9, 7, 26).unwrap();
+        assert_eq!(format_utc_plus_8(utc), "2026-12-23T17:07:26.000000+08:00");
     }
 }
