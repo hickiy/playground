@@ -85,7 +85,7 @@ impl ProfileEditor {
             is_new: true,
             name: String::new(),
             server: String::new(),
-            port: "8388".to_owned(),
+            port: "8095".to_owned(),
             method: "aes-256-gcm".to_owned(),
             secret: String::new(),
             has_existing_secret: false,
