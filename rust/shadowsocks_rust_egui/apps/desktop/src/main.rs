@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use ss_client::{app::run_app, logging::init_logging, paths::AppPaths};
 use ss_client_platform::single_instance::SingleInstance;

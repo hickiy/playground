@@ -712,7 +712,7 @@ impl DesktopApp {
                     ui.end_row();
                     ui.label("密码");
                     if has_secret {
-                        ui.label(RichText::new("已保存到 Windows 凭据管理器").color(GREEN));
+                        ui.label(RichText::new("已保存到系统凭据库").color(GREEN));
                     } else {
                         ui.label(RichText::new("未保存").color(RED));
                     }
@@ -773,7 +773,7 @@ impl DesktopApp {
                         }
                     });
                     if *system_proxy_applied {
-                        ui.label(RichText::new("Windows 系统代理已设置").color(GREEN));
+                        ui.label(RichText::new("系统代理已设置").color(GREEN));
                     } else if snapshot.platform.system_proxy {
                         ui.label(RichText::new("未设置系统代理（仅本地代理）").color(MUTED));
                     } else {
@@ -1065,7 +1065,7 @@ impl DesktopApp {
                     capabilities.system_proxy,
                     egui::Checkbox::new(
                         &mut draft.auto_system_proxy,
-                        "连接时自动设置 Windows 系统代理",
+                        "连接时自动设置系统代理",
                     ),
                 );
                 dirty |= checkbox.changed();
@@ -1078,7 +1078,7 @@ impl DesktopApp {
                 }
                 ui.label(
                     RichText::new(
-                        "只影响读取系统代理的应用；不修改 WinHTTP，也不会替代 TUN 全局模式。",
+                        "只影响读取系统代理的应用，不会替代 TUN 全局模式。",
                     )
                     .small()
                     .color(MUTED),
@@ -1111,7 +1111,7 @@ impl DesktopApp {
                             "PAC 模式在连接期间通过本地 PAC 脚本设置系统代理，按下方规则分流；断开时恢复原设置（包括原有 PAC）。"
                         }
                         SystemProxyMode::Manual => {
-                            "手动代理模式直接写入 WinINet 代理设置；检测到系统已配置 PAC 时会拒绝应用并提示。"
+                            "手动代理模式直接写入系统代理设置；检测到系统已配置 PAC 时会拒绝应用并提示。"
                         }
                     })
                     .small()
@@ -1144,7 +1144,7 @@ impl DesktopApp {
                             .color(MUTED),
                     );
                 } else {
-                    ui.label("绕过列表（WinINet 通配符，分号或换行分隔）");
+                    ui.label("绕过列表（系统代理通配符，分号或换行分隔）");
                     dirty |= ui
                         .add(
                             TextEdit::multiline(&mut draft.bypass_text)
@@ -1186,7 +1186,7 @@ impl DesktopApp {
                     .changed();
                 let login_checkbox = ui.add_enabled(
                     capabilities.autostart,
-                    egui::Checkbox::new(&mut draft.launch_at_login, "登录 Windows 后自动启动"),
+                    egui::Checkbox::new(&mut draft.launch_at_login, "登录系统后自动启动"),
                 );
                 dirty |= login_checkbox.changed();
                 if !capabilities.autostart {

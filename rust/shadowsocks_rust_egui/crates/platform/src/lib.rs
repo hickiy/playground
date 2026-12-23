@@ -8,14 +8,14 @@ use std::sync::Arc;
 use ss_client_core::{Autostart, PlatformCapabilities, SecretStore, SystemProxy};
 
 pub fn capabilities() -> PlatformCapabilities {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         PlatformCapabilities {
             system_proxy: true,
             autostart: true,
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         PlatformCapabilities {
             system_proxy: false,
@@ -29,18 +29,22 @@ pub fn default_system_proxy() -> Arc<dyn SystemProxy> {
     {
         Arc::new(system_proxy::WindowsSystemProxy::new())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(system_proxy::MacosSystemProxy::new())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Arc::new(system_proxy::UnsupportedSystemProxy)
     }
 }
 
 pub fn default_secret_store() -> Arc<dyn SecretStore> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         Arc::new(secret_store::KeyringSecretStore::new("ss-client"))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Arc::new(secret_store::UnsupportedSecretStore)
     }
@@ -51,7 +55,11 @@ pub fn default_autostart() -> Arc<dyn Autostart> {
     {
         Arc::new(autostart::WindowsAutostart)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(autostart::MacosAutostart::new())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Arc::new(autostart::UnsupportedAutostart)
     }

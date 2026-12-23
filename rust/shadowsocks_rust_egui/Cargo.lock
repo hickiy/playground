@@ -2373,6 +2373,8 @@ checksum = "eebcc3aff044e5944a8fbaf69eb277d11986064cba30c468730e8b9909fb551c"
 dependencies = [
  "byteorder",
  "log",
+ "security-framework 2.11.1",
+ "security-framework 3.7.0",
  "windows-sys 0.60.2",
  "zeroize",
 ]
@@ -3652,7 +3654,7 @@ dependencies = [
  "openssl-probe",
  "rustls-pki-types",
  "schannel",
- "security-framework",
+ "security-framework 3.7.0",
 ]
 
 [[package]]
@@ -3719,6 +3721,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "security-framework"
+version = "2.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "897b2245f0b511c87893af39b033e5ca9cce68824c4d7e7630b5a1d339658d02"
+dependencies = [
+ "bitflags 2.13.2",
+ "core-foundation 0.9.4",
+ "core-foundation-sys",
+ "libc",
+ "security-framework-sys",
 ]
 
 [[package]]
@@ -4135,7 +4150,7 @@ dependencies = [
 
 [[package]]
 name = "ss-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4159,7 +4174,7 @@ dependencies = [
 
 [[package]]
 name = "ss-client-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "serde",
@@ -4171,7 +4186,7 @@ dependencies = [
 
 [[package]]
 name = "ss-client-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-lc-sys",
  "reqwest",
@@ -4186,12 +4201,13 @@ dependencies = [
 
 [[package]]
 name = "ss-client-platform"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "keyring",
  "serde",
  "serde_json",
  "ss-client-core",
+ "tempfile",
  "thiserror 2.0.21",
  "uuid",
  "windows-sys 0.61.2",

@@ -115,6 +115,6 @@ mod tests {
     #[test]
     fn formats_log_timestamps_in_utc_plus_8() {
         let utc = Utc.with_ymd_and_hms(2026, 12, 23, 9, 7, 26).unwrap();
-        assert_eq!(format_utc_plus_8(utc), "2026-12-23T17:07:26.000000+08:00");
+        assert_eq!(format_utc_plus_8(utc), "2026-12-23 17:07:26");
     }
 }

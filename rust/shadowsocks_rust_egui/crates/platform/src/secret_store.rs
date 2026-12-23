@@ -1,12 +1,12 @@
 use ss_client_core::{PlatformError, SecretStore};
 use uuid::Uuid;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub struct KeyringSecretStore {
     service: String,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl KeyringSecretStore {
     pub fn new(service: impl Into<String>) -> Self {
         Self {
@@ -19,7 +19,7 @@ impl KeyringSecretStore {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl SecretStore for KeyringSecretStore {
     fn set(&self, profile_id: Uuid, secret: &str) -> Result<(), PlatformError> {
         let entry = keyring::Entry::new(&self.service, &Self::account(profile_id))
@@ -49,10 +49,10 @@ impl SecretStore for KeyringSecretStore {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub struct UnsupportedSecretStore;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl SecretStore for UnsupportedSecretStore {
     fn set(&self, _profile_id: Uuid, _secret: &str) -> Result<(), PlatformError> {
         Err(PlatformError::new("当前平台暂不支持系统凭据库"))

@@ -46,7 +46,16 @@ fn platform_dirs() -> Result<(PathBuf, PathBuf)> {
     ))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn platform_dirs() -> Result<(PathBuf, PathBuf)> {
+    let dirs = ProjectDirs::from("", "", "SsClient").context("无法定位应用配置目录")?;
+    Ok((
+        dirs.config_dir().to_owned(),
+        dirs.data_local_dir().join("logs"),
+    ))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn platform_dirs() -> Result<(PathBuf, PathBuf)> {
     let dirs = ProjectDirs::from("", "", "SsClient").context("无法定位应用配置目录")?;
     Ok((

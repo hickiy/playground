@@ -126,8 +126,8 @@ v0.1 的核心不是“功能多”，而是：
 | 版本 | 目标 |
 |---|---|
 | v0.2 | PAC 系统代理模式（默认）、TUN 模式、规则与 DNS、提权助手 |
-| v0.3 | 订阅（SIP008）、插件支持、自动更新 |
-| 后续 | macOS / Linux 适配、安装包、代码签名、迁移升级 |
+| v0.3 | macOS 平台支持（系统代理、Keychain、LaunchAgent、单实例） |
+| 后续 | 订阅（SIP008）、插件支持、自动更新、Linux 适配、安装包、代码签名、迁移升级 |
 
 ---
 
@@ -564,24 +564,26 @@ v0.1 涉及的值：
    - 基于 `local-tun` / WinTun 做验证。
    - 管理员权限方案：独立提权助手或服务模式，单独做威胁建模。
    - 路由、DNS、网卡清理日志与失败恢复。
-2. **v0.3：订阅与插件**
+2. **v0.3：macOS 平台支持（已实现）**
+   - `SystemProxy` → `/usr/sbin/networksetup` 管理所有网络服务的 HTTP/HTTPS 代理、自动代理配置、自动发现与绕过域名。
+   - `SecretStore` → Keychain；`Autostart` → `~/Library/LaunchAgents/com.ss-client.app.plist`；单实例 → 临时目录文件锁 + Unix Socket。
+   - `core`、`engine`、UI 基本未改动，仅去除 Windows 专属文案。
+3. **后续：订阅与插件**
    - SIP008 订阅、更新与失败回退。
    - 插件进程生命周期与配置透传。
    - 自动更新（需签名与发布流程配合）。
-3. **跨平台**
-   - macOS：`SystemProxy` → SystemConfiguration；`SecretStore` → Keychain；`Autostart` → LaunchAgent。
+4. **跨平台与发布工程**
    - Linux：优先 TUN；`SecretStore` → Secret Service；`Autostart` → XDG autostart。
-   - `core`、`engine`、UI 预期基本不需要改动。
-4. **发布工程**
-   - 安装包、代码签名、升级迁移、崩溃恢复演练。
+   - 安装包（含 macOS `.app` / 代码签名 / 公证）、升级迁移、崩溃恢复演练。
 
 ### 13.2 平台扩展映射
 
-| 能力 | Windows（v0.1） | macOS（后续） | Linux（后续） |
+| 能力 | Windows（v0.1） | macOS（v0.3） | Linux（后续） |
 |---|---|---|---|
-| 系统代理 | WinINet 注册表 + 刷新 API | SystemConfiguration / `networksetup` | 以 TUN 为主 |
+| 系统代理 | WinINet 注册表 + 刷新 API | `networksetup`（SystemConfiguration） | 以 TUN 为主 |
 | 凭据存储 | Credential Manager | Keychain | Secret Service |
 | 开机启动 | 当前用户 `Run` 注册表项 | LaunchAgent | XDG autostart |
+| 单实例 | 命名互斥量 + 事件 | 文件锁 + Unix Socket | 后续实现 |
 | 全局代理 | v0.2 TUN | 后续 TUN / 系统扩展评估 | 后续 TUN |
 
 ---
@@ -689,3 +691,50 @@ v0.2 在 v0.1 系统代理基础上新增 PAC 模式并设为默认，工作区�
 
 - PAC 服务随进程存活；若进程异常退出，`AutoConfigURL` 会指向已关闭的本地端口，直到下次启动根据恢复日志还原（与 v0.1 本地代理端口行为一致）。
 - 仅影响读取 WinINet 系统代理/PAC 设置的应用，不等同于 TUN 全局代理。
+
+---
+
+## 18. v0.3 实现记录：macOS 平台支持
+
+v0.3 在工作区版本 `0.3.0` 中新增 macOS 平台实现，Windows 行为保持不变；原规划的订阅与插件顺延到后续版本。
+
+### 18.1 平台能力映射
+
+| 能力 | 实现 |
+|---|---|
+| 系统代理 | `crates/platform/src/system_proxy/macos.rs`：`MacosSystemProxy` + `NetworksetupBackend`，调用 `/usr/sbin/networksetup` 读写每个网络服务的代理设置；抽象 `MacosProxyBackend` 供内存后端单测。 |
+| 凭据存储 | `keyring` 启用 `apple-native` feature，与 Windows 共用 `KeyringSecretStore`（macOS 写入 Keychain，服务名 `ss-client`）。 |
+| 开机启动 | `MacosAutostart` 写入 `~/Library/LaunchAgents/com.ss-client.app.plist`（`RunAtLoad=true`，原子写入）；关闭时删除 plist。 |
+| 单实例 | `SingleInstance`：临时目录文件锁（`File::try_lock`，进程退出自动释放）决定首选实例，Unix Socket 通知首个实例显示窗口；崩溃残留的 Socket 会在重新获锁后清理。 |
+| 路径 | `~/Library/Application Support/SsClient/config.json`、`system-proxy-journal.json`、`logs/ss-client.log.*`。 |
+| 平台能力 | `capabilities()` 在 Windows 与 macOS 返回 `system_proxy = true, autostart = true`；Linux 等平台继续返回 `Unsupported*`。 |
+
+### 18.2 macOS 系统代理设计
+
+- 快照按网络服务（`networksetup -listallnetworkservices`，去除禁用服务的 `*` 前缀）保存：`web_proxy`、`secure_web_proxy`（启用、服务器、端口）、`auto_proxy`（启用、URL）、`auto_discovery`、`bypass_domains`。
+- 快照 JSON 使用 `#[serde(deny_unknown_fields)]` 且拒绝非法服务名（空名称、以 `-` 开头、包含换行/控制字符）和非法代理参数（以 `-` 开头或含控制字符），避免恢复日志注入任意命令参数。
+- 手动模式：为所有网络服务写入 HTTP/HTTPS 代理 `127.0.0.1:<http_port>`、绕过域名，保留原有自动代理配置与自动发现；若任一服务已启用非空 PAC URL，拒绝应用并提示。
+- PAC 模式：写入本地 PAC URL（校验为 `http://127.0.0.1:...`）、HTTP/HTTPS 代理回退、绕过域名并关闭自动发现；自动代理配置最后写入，确保其他字段就绪后再激活 PAC。
+- 应用失败时尽力回滚到应用前快照；恢复时逐个字段写入，单字段失败后仍继续恢复其余字段，最后统一通知；`restore_unless_modified` 按字段比较当前值、应用值与原始值，只恢复未被外部修改的字段并报告外部变更。
+- `networksetup` 限制：`-setwebproxy` 接受空服务器与端口 0，可以精确清除禁用代理的旧值；但 `-setautoproxyurl` 不接受空 URL，因此原始没有 PAC URL 时只能关闭自动代理开关，残留 URL 文本保持禁用状态，不影响后续手动模式使用。
+
+### 18.3 其他 macOS 适配
+
+- `apps/desktop/src/main.rs` 的 `windows_subsystem` 属性仅对 Windows 目标启用。
+- 设置页与状态文案去除 Windows / WinINet / 凭据管理器专属措辞，改为跨平台描述（“系统代理”“系统凭据库”“登录系统后自动启动”）。
+- 单实例唤醒沿用 `SingleInstance::poll_activate()`，与 Windows 事件轮询同一事件循环路径。
+- `apps/desktop/src/logging.rs` 中一处旧的时间戳断言更新为当前 `%Y-%m-%d %H:%M:%S` 输出格式，使 macOS 全量测试通过。
+- 新增 `scripts/package-macos.sh`：从 `assets/ss-client.ico` 生成 `AppIcon.icns`，组装 `SS Client.app`（含 `Info.plist`、许可证与 README），执行 ad-hoc 签名，生成带 `/Applications` 快捷方式的 DMG 并验证挂载与签名。
+
+### 18.4 自动化测试与验证
+
+- `crates/platform`（macOS）：内存后端覆盖手动 / PAC 应用与精确恢复、PAC 拒绝、PAC 替换、无原始 PAC 时的恢复限制、多服务应用与失败回滚、外部修改保护、零端口与非法 PAC URL 拒绝、快照校验、`networksetup` 输出解析；LaunchAgent plist 生成 / 转义 / 读写；单实例锁与唤醒。
+- 在 macOS 上以真实 `networksetup` 执行手动模式应用 / 恢复验证：快照、应用、恢复后与原始快照一致（测试后已恢复本机代理）。
+- `cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --check` 通过；`crates/core`、`crates/engine`、`apps/desktop` 的测试在 macOS 全部通过。
+
+### 18.5 已知限制
+
+- 提供 `.app` 与 DMG 本地安装包（ad-hoc 签名），尚未提供 Developer ID 代码签名与公证；直接从网络分发时需由用户手动放行或后续补齐签名。
+- 未管理 macOS 的 SOCKS 系统代理，仅管理 HTTP / HTTPS / PAC / 自动发现 / 绕过域名。
+- 未实现 macOS 下 PAC URL 文本的清空（见 18.2 说明）。
+- 不修改 macOS 系统层面的 DNS 或 TUN 路由，仍只影响读取系统代理设置的应用。

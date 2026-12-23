@@ -12,8 +12,11 @@ serde_json.workspace = true
 ss-client-core = { path = "../core" }
 thiserror.workspace = true
 uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 winreg.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+tempfile.workspace = true
