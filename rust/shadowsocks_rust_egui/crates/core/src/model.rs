@@ -181,7 +181,7 @@ pub fn probe_host(probe_url: &str) -> Option<String> {
 pub fn normalize_bypass_list(items: &[String]) -> Vec<String> {
     let mut result = Vec::new();
     for item in items {
-        for part in item.split(';') {
+        for part in item.split([';', '\n', '\r']) {
             let part = part.trim();
             if !part.is_empty() && !result.iter().any(|existing| existing == part) {
                 result.push(part.to_owned());
@@ -349,6 +349,26 @@ mod tests {
         assert_eq!(normalized.server, "2001:db8::1");
         assert_eq!(normalized.method, "aes-256-gcm");
         assert_eq!(validate_profile(&profile), Ok(()));
+    }
+
+    #[test]
+    fn splits_bypass_lists_on_newlines_and_semicolons() {
+        assert_eq!(
+            parse_bypass_list("*.github.com\r\ngithub.*.com\n;example.org"),
+            vec![
+                "*.github.com".to_owned(),
+                "github.*.com".to_owned(),
+                "example.org".to_owned()
+            ]
+        );
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "pac_whitelist": ["*github.com\ngithub.*.com"],
+        }))
+        .unwrap();
+        assert_eq!(
+            settings.normalized().pac_whitelist,
+            vec!["*github.com".to_owned(), "github.*.com".to_owned()]
+        );
     }
 
     #[test]

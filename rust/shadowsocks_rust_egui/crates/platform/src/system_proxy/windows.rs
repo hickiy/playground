@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use ss_client_core::{
-    PlatformError, SystemProxy, SystemProxyConfig, SystemProxyMode, SystemProxySnapshot,
+    PlatformError, RestoreOutcome, SystemProxy, SystemProxyConfig, SystemProxyMode,
+    SystemProxySnapshot,
 };
 use winreg::{
     RegKey, RegValue,
@@ -347,10 +348,39 @@ impl<B: RegistryBackend> SystemProxy for WindowsSystemProxy<B> {
         self.snapshot_inner()?.to_core()
     }
 
-    fn current_matches(&self, applied: &SystemProxySnapshot) -> Result<bool, PlatformError> {
+    fn restore_unless_modified(
+        &self,
+        applied: &SystemProxySnapshot,
+        original: &SystemProxySnapshot,
+    ) -> Result<RestoreOutcome, PlatformError> {
         let applied = WindowsProxySnapshot::from_core(applied)?;
+        let original = WindowsProxySnapshot::from_core(original)?;
         let current = self.snapshot_inner()?;
-        Ok(current == applied)
+        let mut wrote = false;
+        let mut external_change_kept = false;
+        for name in MANAGED_VALUES {
+            let (Some(current_value), Some(applied_value), Some(original_value)) = (
+                current.values.get(name),
+                applied.values.get(name),
+                original.values.get(name),
+            ) else {
+                continue;
+            };
+            if current_value == applied_value {
+                if current_value != original_value {
+                    self.backend.write(name, original_value)?;
+                    wrote = true;
+                }
+            } else if current_value != original_value {
+                external_change_kept = true;
+            }
+        }
+        if wrote {
+            self.backend.notify()?;
+        }
+        Ok(RestoreOutcome {
+            external_change_kept,
+        })
     }
 }
 
@@ -476,21 +506,48 @@ mod tests {
     }
 
     #[test]
-    fn current_detects_external_modification() {
+    fn restore_unless_modified_accepts_external_values_already_equal_to_original() {
+        let backend = MemoryBackend::default();
+        backend.set("ProxyEnable", RegState::dword(0));
+        backend.set("AutoDetect", RegState::dword(1));
+        let proxy = WindowsSystemProxy::with_backend(&backend);
+        let original = proxy.snapshot().unwrap();
+        let applied = proxy.apply(&pac_config()).unwrap();
+
+        // Another program resets some values back to what existed before the client applied.
+        backend.set("AutoDetect", RegState::dword(1));
+        backend.set("ProxyOverride", RegState::Missing);
+
+        let outcome = proxy.restore_unless_modified(&applied, &original).unwrap();
+        assert!(!outcome.external_change_kept);
+        assert_eq!(proxy.snapshot().unwrap(), original);
+        assert_eq!(backend.get("AutoConfigURL"), RegState::Missing);
+        assert_eq!(backend.get("ProxyEnable"), RegState::dword(0));
+        assert_eq!(backend.get("ProxyServer"), RegState::Missing);
+        assert_eq!(backend.get("ProxyOverride"), RegState::Missing);
+        assert_eq!(backend.get("AutoDetect"), RegState::dword(1));
+    }
+
+    #[test]
+    fn restore_unless_modified_keeps_real_external_changes() {
         let backend = MemoryBackend::default();
         backend.set("AutoDetect", RegState::dword(1));
         let proxy = WindowsSystemProxy::with_backend(&backend);
-        let applied = proxy.apply(&config()).unwrap();
-        assert_eq!(proxy.current().unwrap(), applied);
-        assert!(proxy.current_matches(&applied).unwrap());
+        let original = proxy.snapshot().unwrap();
+        let applied = proxy.apply(&pac_config()).unwrap();
 
-        backend.set("AutoDetect", RegState::dword(0));
-        assert!(!proxy.current_matches(&applied).unwrap());
+        backend.set("ProxyOverride", RegState::string("external-bypass"));
 
-        backend.set("AutoDetect", RegState::dword(1));
-        backend.set("ProxyServer", RegState::string("external:9999"));
-        assert_ne!(proxy.current().unwrap(), applied);
-        assert!(!proxy.current_matches(&applied).unwrap());
+        let outcome = proxy.restore_unless_modified(&applied, &original).unwrap();
+        assert!(outcome.external_change_kept);
+        assert_eq!(
+            backend.get("ProxyOverride"),
+            RegState::string("external-bypass")
+        );
+        assert_eq!(backend.get("AutoConfigURL"), RegState::Missing);
+        assert_eq!(backend.get("ProxyServer"), RegState::Missing);
+        assert_eq!(backend.get("ProxyEnable"), RegState::Missing);
+        assert_eq!(backend.get("AutoDetect"), RegState::dword(1));
     }
 
     #[test]
@@ -544,7 +601,7 @@ mod tests {
             RegState::string("localhost;127.*")
         );
         assert_eq!(backend.get("AutoDetect"), RegState::dword(0));
-        assert!(proxy.current_matches(&applied).unwrap());
+        assert_eq!(proxy.current().unwrap(), applied);
 
         proxy.restore(&original).unwrap();
         assert_eq!(proxy.snapshot().unwrap(), original);

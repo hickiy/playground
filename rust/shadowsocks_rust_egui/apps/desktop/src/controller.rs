@@ -867,41 +867,22 @@ impl Actor {
         let mut clear_warning = None;
 
         if let Some(journal) = journal_opt {
-            match self.params.system_proxy.current_matches(&journal.applied) {
-                Ok(true) => {
-                    match self.params.system_proxy.restore(&journal.original) {
-                        Ok(()) => {
-                            if let Err(err) = self.params.journal_store.clear() {
-                                clear_warning = Some(format!("清理系统代理恢复日志失败: {err}"));
-                            }
-                            if let Some(session) = self.session.as_mut() {
-                                session.journal = None;
-                            }
-                        }
-                        Err(err) => {
-                            self.state = ConnectionState::Connected {
-                                profile_id,
-                                socks_port: ports.socks,
-                                http_port: ports.http,
-                                system_proxy_applied: true,
-                            };
-                            self.system_proxy_warning = Some(format!("系统代理恢复失败: {err}"));
-                            self.set_notice(
-                            NoticeLevel::Error,
-                            format!("断开失败：系统代理恢复失败: {err}。本地代理保持运行，可重试断开"),
-                        );
-                            self.emit_snapshot();
-                            return false;
-                        }
+            match self
+                .params
+                .system_proxy
+                .restore_unless_modified(&journal.applied, &journal.original)
+            {
+                Ok(outcome) => {
+                    if let Err(err) = self.params.journal_store.clear() {
+                        clear_warning = Some(format!("清理系统代理恢复日志失败: {err}"));
                     }
-                }
-                Ok(false) => {
-                    let _ = self.params.journal_store.clear();
                     if let Some(session) = self.session.as_mut() {
                         session.journal = None;
                     }
-                    external_warning =
-                        Some("检测到系统代理已被外部修改，未覆盖当前设置".to_owned());
+                    if outcome.external_change_kept {
+                        external_warning =
+                            Some("检测到系统代理已被外部修改，未覆盖当前设置".to_owned());
+                    }
                 }
                 Err(err) => {
                     self.state = ConnectionState::Connected {
@@ -910,10 +891,10 @@ impl Actor {
                         http_port: ports.http,
                         system_proxy_applied: true,
                     };
-                    self.system_proxy_warning = Some(format!("读取系统代理状态失败: {err}"));
+                    self.system_proxy_warning = Some(format!("系统代理恢复失败: {err}"));
                     self.set_notice(
                         NoticeLevel::Error,
-                        format!("断开失败：读取系统代理状态失败: {err}。本地代理保持运行"),
+                        format!("断开失败：系统代理恢复失败: {err}。本地代理保持运行，可重试断开"),
                     );
                     self.emit_snapshot();
                     return false;
@@ -968,37 +949,27 @@ impl Actor {
         let reason = message.unwrap_or_else(|| "本地代理服务意外停止".to_owned());
         let mut notice = Notice::new(NoticeLevel::Error, reason.clone());
         if let Some(journal) = journal {
-            match self.params.system_proxy.current_matches(&journal.applied) {
-                Ok(true) => match self.params.system_proxy.restore(&journal.original) {
-                    Ok(()) => {
-                        let _ = self.params.journal_store.clear();
+            match self
+                .params
+                .system_proxy
+                .restore_unless_modified(&journal.applied, &journal.original)
+            {
+                Ok(outcome) => {
+                    let _ = self.params.journal_store.clear();
+                    if outcome.external_change_kept {
+                        let warning = "检测到系统代理已被外部修改，未覆盖当前设置".to_owned();
+                        self.system_proxy_warning = Some(warning.clone());
+                        notice = Notice::new(NoticeLevel::Warning, format!("{reason}；{warning}"));
+                    } else {
                         self.system_proxy_warning = None;
                     }
-                    Err(err) => {
-                        self.pending_journal = Some(journal);
-                        self.system_proxy_warning = Some(format!("系统代理恢复失败: {err}"));
-                        notice = Notice::new(
-                            NoticeLevel::Error,
-                            format!(
-                                "{reason}；并且系统代理恢复失败: {err}。请点击“恢复系统代理”重试"
-                            ),
-                        );
-                    }
-                },
-                Ok(false) => {
-                    let _ = self.params.journal_store.clear();
-                    let warning = "检测到系统代理已被外部修改，未覆盖当前设置".to_owned();
-                    self.system_proxy_warning = Some(warning.clone());
-                    notice = Notice::new(NoticeLevel::Warning, format!("{reason}；{warning}"));
                 }
                 Err(err) => {
                     self.pending_journal = Some(journal);
-                    self.system_proxy_warning = Some(format!("读取系统代理状态失败: {err}"));
+                    self.system_proxy_warning = Some(format!("系统代理恢复失败: {err}"));
                     notice = Notice::new(
                         NoticeLevel::Error,
-                        format!(
-                            "{reason}；并且无法确认系统代理状态: {err}。请点击“恢复系统代理”重试"
-                        ),
+                        format!("{reason}；并且系统代理恢复失败: {err}。请点击“恢复系统代理”重试"),
                     );
                 }
             }
@@ -1083,11 +1054,19 @@ impl Actor {
             return true;
         };
 
-        match self.params.system_proxy.current_matches(&journal.applied) {
-            Ok(true) => match self.params.system_proxy.restore(&journal.original) {
-                Ok(()) => {
-                    let clear_error = self.params.journal_store.clear().err();
-                    self.pending_journal = None;
+        match self
+            .params
+            .system_proxy
+            .restore_unless_modified(&journal.applied, &journal.original)
+        {
+            Ok(outcome) => {
+                let clear_error = self.params.journal_store.clear().err();
+                self.pending_journal = None;
+                if outcome.external_change_kept {
+                    let message = "检测到系统代理已被外部修改，未覆盖当前设置".to_owned();
+                    self.system_proxy_warning = Some(message.clone());
+                    self.set_notice(NoticeLevel::Warning, message);
+                } else {
                     self.system_proxy_warning = None;
                     match clear_error {
                         Some(err) => {
@@ -1102,30 +1081,16 @@ impl Actor {
                             );
                         }
                     }
-                    true
                 }
-                Err(err) => {
-                    let message = format!("系统代理恢复失败: {err}");
-                    self.system_proxy_warning = Some(message.clone());
-                    self.set_notice(
-                        NoticeLevel::Error,
-                        format!("{message}。请检查系统设置后重试"),
-                    );
-                    false
-                }
-            },
-            Ok(false) => {
-                let _ = self.params.journal_store.clear();
-                self.pending_journal = None;
-                let message = "检测到系统代理已被外部修改，未覆盖当前设置".to_owned();
-                self.system_proxy_warning = Some(message.clone());
-                self.set_notice(NoticeLevel::Warning, message);
                 true
             }
             Err(err) => {
-                let message = format!("读取系统代理状态失败: {err}");
+                let message = format!("系统代理恢复失败: {err}");
                 self.system_proxy_warning = Some(message.clone());
-                self.set_notice(NoticeLevel::Error, format!("{message}。请重试"));
+                self.set_notice(
+                    NoticeLevel::Error,
+                    format!("{message}。请检查系统设置后重试"),
+                );
                 false
             }
         }

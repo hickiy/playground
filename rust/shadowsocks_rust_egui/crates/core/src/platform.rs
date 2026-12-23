@@ -35,6 +35,13 @@ pub struct SystemProxyConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemProxySnapshot(pub serde_json::Value);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreOutcome {
+    /// True when some managed values were changed externally to values other than the original
+    /// snapshot, so they were left untouched and system state still differs from the original.
+    pub external_change_kept: bool,
+}
+
 pub trait SecretStore: Send + Sync {
     fn set(&self, profile_id: Uuid, secret: &str) -> Result<(), PlatformError>;
     fn get(&self, profile_id: Uuid) -> Result<Option<String>, PlatformError>;
@@ -51,10 +58,14 @@ pub trait SystemProxy: Send + Sync {
     fn apply(&self, config: &SystemProxyConfig) -> Result<SystemProxySnapshot, PlatformError>;
     fn restore(&self, snapshot: &SystemProxySnapshot) -> Result<(), PlatformError>;
     fn current(&self) -> Result<SystemProxySnapshot, PlatformError>;
-    /// Return whether all managed proxy values still equal the snapshot written by this client.
-    /// Any external modification, including PAC or auto-detect related values, must be detected
-    /// so that disconnect never overwrites the user's newer settings.
-    fn current_matches(&self, applied: &SystemProxySnapshot) -> Result<bool, PlatformError>;
+    /// Restore `original` for every managed value that still equals `applied`; values changed
+    /// externally are left untouched so newer settings written by the user or other software
+    /// are never overwritten.
+    fn restore_unless_modified(
+        &self,
+        applied: &SystemProxySnapshot,
+        original: &SystemProxySnapshot,
+    ) -> Result<RestoreOutcome, PlatformError>;
 }
 
 pub trait Autostart: Send + Sync {

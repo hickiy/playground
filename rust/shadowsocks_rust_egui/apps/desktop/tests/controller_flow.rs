@@ -20,8 +20,8 @@ use ss_client::{
 use ss_client_core::{
     AppConfig, AppSnapshot, Autostart, Command, ConfigStore, ConnectionState, ControllerEvent,
     FileConfigStore, FileJournalStore, JournalStore, PlatformCapabilities, PlatformError,
-    ProbeState, Profile, RestoreJournal, SecretStore, Settings, SystemProxy, SystemProxyConfig,
-    SystemProxyMode, SystemProxySnapshot,
+    ProbeState, Profile, RestoreJournal, RestoreOutcome, SecretStore, Settings, SystemProxy,
+    SystemProxyConfig, SystemProxyMode, SystemProxySnapshot,
 };
 use tempfile::TempDir;
 use tokio::{
@@ -246,12 +246,38 @@ impl SystemProxy for FakeSystemProxy {
         Ok(SystemProxySnapshot(state.values.clone()))
     }
 
-    fn current_matches(&self, applied: &SystemProxySnapshot) -> Result<bool, PlatformError> {
-        let state = self.state.lock().unwrap();
-        if let Some(error) = state.fail_current.clone() {
+    fn restore_unless_modified(
+        &self,
+        applied: &SystemProxySnapshot,
+        original: &SystemProxySnapshot,
+    ) -> Result<RestoreOutcome, PlatformError> {
+        let mut state = self.state.lock().unwrap();
+        state.restore_calls += 1;
+        if let Some(error) = state.fail_restore.clone() {
             return Err(PlatformError::new(error));
         }
-        Ok(state.values == applied.0)
+        let mut external_change_kept = false;
+        if let (Some(current), Some(applied), Some(original)) = (
+            state.values.as_object_mut(),
+            applied.0.as_object(),
+            original.0.as_object(),
+        ) {
+            for (name, current_value) in current.iter_mut() {
+                let (Some(applied_value), Some(original_value)) =
+                    (applied.get(name), original.get(name))
+                else {
+                    continue;
+                };
+                if current_value == applied_value {
+                    *current_value = original_value.clone();
+                } else if current_value != original_value {
+                    external_change_kept = true;
+                }
+            }
+        }
+        Ok(RestoreOutcome {
+            external_change_kept,
+        })
     }
 }
 
@@ -580,7 +606,7 @@ async fn startup_restores_matching_pending_journal() {
     let applied = applied.unwrap();
     // Simulate a crash after applying the proxy: registry values equal applied.
     harness.proxy.set_external_proxy(applied.0.clone());
-    assert!(harness.proxy.current_matches(&applied).unwrap());
+    assert_eq!(harness.proxy.current().unwrap(), applied);
     harness
         .journal_store
         .save(&RestoreJournal::new(original.clone(), applied))
@@ -627,7 +653,13 @@ async fn startup_does_not_overwrite_external_proxy_change() {
 
     let (client, _) = harness.spawn();
     let snapshot = wait_snapshot(&client, Duration::from_secs(2), |_| true);
-    assert_eq!(harness.proxy.values(), external);
+    let values = harness.proxy.values();
+    assert_eq!(
+        values["ProxyServer"],
+        serde_json::json!("manual.proxy:3128")
+    );
+    assert_eq!(values["ProxyOverride"], serde_json::json!("manual"));
+    assert_eq!(values["ProxyEnable"], serde_json::json!(0));
     assert!(
         snapshot
             .system_proxy_warning
@@ -1078,12 +1110,89 @@ async fn disconnect_detects_external_proxy_change_and_does_not_overwrite() {
     let disconnected = wait_snapshot(&client, Duration::from_secs(3), |snapshot| {
         snapshot.connection == ConnectionState::Disconnected
     });
-    assert_eq!(harness.proxy.values(), external);
+    let values = harness.proxy.values();
+    assert_eq!(
+        values["ProxyServer"],
+        serde_json::json!("manual.proxy:3128")
+    );
+    assert_eq!(values["ProxyEnable"], serde_json::json!(0));
+    assert_eq!(values["ProxyOverride"], serde_json::json!("old-bypass"));
     assert!(
         disconnected
             .system_proxy_warning
             .as_deref()
             .is_some_and(|message| message.contains("外部修改"))
+    );
+    assert!(harness.journal_store.load().unwrap().is_none());
+
+    drain_events(&client);
+    client.send(Command::Shutdown).unwrap();
+    assert!(wait_until_exit(&client, Duration::from_secs(2)));
+    origin.abort();
+    ss_server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disconnect_restores_own_values_after_external_reset_to_original() {
+    let ss_port = free_port();
+    let ss_server = start_ss_server(ss_port, PASSWORD).await;
+    let (origin_port, origin) = start_http_origin().await;
+    let socks_port = free_port();
+    let http_port = free_port();
+    let profile = profile("ExternalReset", ss_port);
+
+    let harness = Harness::new();
+    harness.secrets.insert(profile.id, PASSWORD);
+    let mut config = connect_ready_config(
+        profile.clone(),
+        socks_port,
+        http_port,
+        format!("http://127.0.0.1:{origin_port}/"),
+    );
+    config.settings.system_proxy_mode = SystemProxyMode::Pac;
+    config.settings.pac_whitelist = vec!["*.github.com".to_owned()];
+    harness.save_config(&config);
+    let original = serde_json::json!({
+        "ProxyEnable": 1,
+        "ProxyServer": "old.proxy:8080",
+        "ProxyOverride": "old-bypass",
+        "AutoConfigURL": "http://corp.example/proxy.pac",
+        "AutoDetect": 1,
+    });
+    harness.proxy.set_external_proxy(original.clone());
+
+    let (client, _) = harness.spawn();
+    wait_snapshot(&client, Duration::from_secs(2), |_| true);
+    drain_events(&client);
+    client.send(Command::Connect { id: profile.id }).unwrap();
+    wait_snapshot(&client, Duration::from_secs(3), |snapshot| {
+        snapshot.connection.is_connected()
+    });
+
+    // Another program (e.g. a corporate proxy agent) resets some values to the original ones
+    // while the client stays connected.
+    harness.proxy.set_external_proxy(serde_json::json!({
+        "ProxyEnable": 1,
+        "ProxyServer": format!(
+            "http=127.0.0.1:{http_port};https=127.0.0.1:{http_port}"
+        ),
+        "ProxyOverride": "old-bypass",
+        "AutoConfigURL": harness.proxy.values()["AutoConfigURL"].clone(),
+        "AutoDetect": 1,
+    }));
+
+    drain_events(&client);
+    client.send(Command::Disconnect).unwrap();
+    let disconnected = wait_snapshot(&client, Duration::from_secs(3), |snapshot| {
+        snapshot.connection == ConnectionState::Disconnected
+    });
+    assert_eq!(harness.proxy.values(), original);
+    assert!(disconnected.system_proxy_warning.is_none());
+    assert!(
+        disconnected
+            .notice
+            .as_ref()
+            .is_some_and(|notice| notice.message.contains("已断开连接"))
     );
     assert!(harness.journal_store.load().unwrap().is_none());
 
