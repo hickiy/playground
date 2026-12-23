@@ -1,0 +1,21 @@
+[package]
+name = "ss-client-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# Enables bundled NASM objects for aws-lc-sys on Windows (no NASM installation required).
+aws-lc-sys.workspace = true
+reqwest.workspace = true
+shadowsocks.workspace = true
+shadowsocks-service.workspace = true
+ss-client-core = { path = "../core" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+shadowsocks-service = { workspace = true, features = ["server"] }
