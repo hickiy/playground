@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use ss_client_core::{PlatformError, SystemProxy, SystemProxyConfig, SystemProxySnapshot};
+use ss_client_core::{
+    PlatformError, SystemProxy, SystemProxyConfig, SystemProxyMode, SystemProxySnapshot,
+};
 use winreg::{
     RegKey, RegValue,
     enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, RegType},
@@ -244,17 +246,57 @@ impl<B: RegistryBackend> WindowsSystemProxy<B> {
 
     fn desired_values(
         config: &SystemProxyConfig,
-    ) -> Result<[(&'static str, RegState); 3], PlatformError> {
+    ) -> Result<Vec<(&'static str, RegState)>, PlatformError> {
         if config.http_port == 0 {
             return Err(PlatformError::new("本地 HTTP 端口无效"));
         }
-        let proxy_server = format!("http=127.0.0.1:{0};https=127.0.0.1:{0}", config.http_port);
-        let bypass = config.bypass.join(";");
-        Ok([
-            ("ProxyEnable", RegState::dword(1)),
-            ("ProxyServer", RegState::string(&proxy_server)),
-            ("ProxyOverride", RegState::string(&bypass)),
-        ])
+        match config.mode {
+            SystemProxyMode::Manual => {
+                let proxy_server =
+                    format!("http=127.0.0.1:{0};https=127.0.0.1:{0}", config.http_port);
+                let bypass = config.bypass.join(";");
+                Ok(vec![
+                    ("ProxyEnable", RegState::dword(1)),
+                    ("ProxyServer", RegState::string(&proxy_server)),
+                    ("ProxyOverride", RegState::string(&bypass)),
+                ])
+            }
+            SystemProxyMode::Pac => {
+                let pac_url = config
+                    .pac_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|url| {
+                        url.starts_with("http://127.0.0.1:")
+                            && !url.chars().any(char::is_whitespace)
+                    })
+                    .ok_or_else(|| PlatformError::new("PAC 模式需要有效的本地 PAC 地址"))?;
+                // Write the manual proxy as a fallback for apps that ignore AutoConfigURL, and
+                // write AutoConfigURL last so the PAC activates only after other values are set.
+                let proxy_server =
+                    format!("http=127.0.0.1:{0};https=127.0.0.1:{0}", config.http_port);
+                let bypass = config.bypass.join(";");
+                Ok(vec![
+                    ("AutoConfigURL", RegState::string(pac_url)),
+                    ("ProxyEnable", RegState::dword(1)),
+                    ("ProxyServer", RegState::string(&proxy_server)),
+                    ("ProxyOverride", RegState::string(&bypass)),
+                    ("AutoDetect", RegState::dword(0)),
+                ])
+            }
+        }
+    }
+
+    fn check_existing_pac(
+        config: &SystemProxyConfig,
+        snapshot: &WindowsProxySnapshot,
+    ) -> Result<(), PlatformError> {
+        if config.mode == SystemProxyMode::Manual && snapshot.auto_config_url().is_some() {
+            return Err(PlatformError::new(
+                "检测到系统已配置自动代理脚本 (PAC)。请在设置中选择 PAC 模式，或先在 Windows 设置中关闭自动代理脚本",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -268,11 +310,7 @@ impl<B: RegistryBackend> SystemProxy for WindowsSystemProxy<B> {
         config: &SystemProxyConfig,
     ) -> Result<SystemProxySnapshot, PlatformError> {
         let mut snapshot = self.snapshot_inner()?;
-        if snapshot.auto_config_url().is_some() {
-            return Err(PlatformError::new(
-                "检测到系统已配置自动代理脚本 (PAC)。请先在 Windows 设置中关闭自动代理脚本，或关闭“连接时自动设置系统代理”后重试",
-            ));
-        }
+        Self::check_existing_pac(config, &snapshot)?;
         for (name, state) in Self::desired_values(config)? {
             snapshot.values.insert(name.to_owned(), state);
         }
@@ -281,15 +319,11 @@ impl<B: RegistryBackend> SystemProxy for WindowsSystemProxy<B> {
 
     fn apply(&self, config: &SystemProxyConfig) -> Result<SystemProxySnapshot, PlatformError> {
         let before = self.snapshot_inner()?;
-        if before.auto_config_url().is_some() {
-            return Err(PlatformError::new(
-                "检测到系统已配置自动代理脚本 (PAC)。请先在 Windows 设置中关闭自动代理脚本，或关闭“连接时自动设置系统代理”后重试",
-            ));
-        }
+        Self::check_existing_pac(config, &before)?;
         let desired = Self::desired_values(config)?;
 
         let apply_result = (|| -> Result<(), PlatformError> {
-            // Write the override and server first, and enable manual proxy last.
+            // Write the less significant values first so the proxy only becomes active last.
             for (name, state) in desired.iter().rev() {
                 self.backend.write(name, state)?;
             }
@@ -372,8 +406,19 @@ mod tests {
 
     fn config() -> SystemProxyConfig {
         SystemProxyConfig {
+            mode: SystemProxyMode::Manual,
             http_port: 1080,
             bypass: vec!["localhost".to_owned(), "127.*".to_owned()],
+            pac_url: None,
+        }
+    }
+
+    fn pac_config() -> SystemProxyConfig {
+        SystemProxyConfig {
+            mode: SystemProxyMode::Pac,
+            http_port: 1080,
+            bypass: vec!["localhost".to_owned(), "127.*".to_owned()],
+            pac_url: Some("http://127.0.0.1:45321/proxy.pac".to_owned()),
         }
     }
 
@@ -392,7 +437,7 @@ mod tests {
         assert_eq!(backend.get("ProxyEnable"), RegState::dword(1));
         assert_eq!(
             backend.get("ProxyServer"),
-            RegState::string("http=127.0.0.1:10808;https=127.0.0.1:10808")
+            RegState::string("http=127.0.0.1:1080;https=127.0.0.1:1080")
         );
         let server = backend.get("ProxyServer").as_string().unwrap();
         assert!(!server.contains("socks="));
@@ -465,6 +510,62 @@ mod tests {
         let proxy = WindowsSystemProxy::with_backend(&backend);
         let mut cfg = config();
         cfg.http_port = 0;
+        let before = proxy.snapshot().unwrap();
+        assert!(proxy.apply(&cfg).is_err());
+        assert_eq!(proxy.snapshot().unwrap(), before);
+    }
+
+    #[test]
+    fn pac_mode_replaces_existing_pac_and_restores_it() {
+        let backend = MemoryBackend::default();
+        backend.set("ProxyEnable", RegState::dword(1));
+        backend.set("ProxyServer", RegState::string("old:8080"));
+        backend.set(
+            "AutoConfigURL",
+            RegState::string("http://corp.example/proxy.pac"),
+        );
+        backend.set("AutoDetect", RegState::dword(1));
+        let proxy = WindowsSystemProxy::with_backend(&backend);
+
+        let original = proxy.snapshot().unwrap();
+        let applied = proxy.apply(&pac_config()).unwrap();
+        assert_ne!(applied, original);
+        assert_eq!(
+            backend.get("AutoConfigURL"),
+            RegState::string("http://127.0.0.1:45321/proxy.pac")
+        );
+        assert_eq!(backend.get("ProxyEnable"), RegState::dword(1));
+        assert_eq!(
+            backend.get("ProxyServer"),
+            RegState::string("http=127.0.0.1:1080;https=127.0.0.1:1080")
+        );
+        assert_eq!(
+            backend.get("ProxyOverride"),
+            RegState::string("localhost;127.*")
+        );
+        assert_eq!(backend.get("AutoDetect"), RegState::dword(0));
+        assert!(proxy.current_matches(&applied).unwrap());
+
+        proxy.restore(&original).unwrap();
+        assert_eq!(proxy.snapshot().unwrap(), original);
+        assert_eq!(
+            backend.get("AutoConfigURL"),
+            RegState::string("http://corp.example/proxy.pac")
+        );
+        assert_eq!(backend.get("ProxyEnable"), RegState::dword(1));
+        assert_eq!(backend.get("AutoDetect"), RegState::dword(1));
+        assert_eq!(backend.get("ProxyServer"), RegState::string("old:8080"));
+    }
+
+    #[test]
+    fn pac_mode_requires_loopback_pac_url() {
+        let backend = MemoryBackend::default();
+        let proxy = WindowsSystemProxy::with_backend(&backend);
+        let mut cfg = pac_config();
+        cfg.pac_url = Some("http://evil.example/proxy.pac".to_owned());
+        assert!(proxy.apply(&cfg).is_err());
+        cfg.pac_url = None;
+        assert!(proxy.expected_applied(&cfg).is_err());
         let before = proxy.snapshot().unwrap();
         assert!(proxy.apply(&cfg).is_err());
         assert_eq!(proxy.snapshot().unwrap(), before);

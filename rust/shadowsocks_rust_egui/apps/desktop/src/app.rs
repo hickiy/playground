@@ -7,8 +7,8 @@ use eframe::egui::{
 };
 use ss_client_core::{
     AppSnapshot, Command, ConnectionState, ControllerEvent, NoticeLevel, PlatformCapabilities,
-    ProbeState, Profile, SUPPORTED_METHODS, Settings, format_bypass_list, parse_bypass_list,
-    validate_profile, validate_secret, validate_settings,
+    ProbeState, Profile, SUPPORTED_METHODS, Settings, SystemProxyMode, format_bypass_list,
+    parse_bypass_list, probe_host, validate_profile, validate_secret, validate_settings,
 };
 use ss_client_platform::single_instance::SingleInstance;
 use tracing::{info, warn};
@@ -113,6 +113,8 @@ struct SettingsUi {
     local_socks_port: String,
     local_http_port: String,
     auto_system_proxy: bool,
+    system_proxy_mode: SystemProxyMode,
+    pac_whitelist_text: String,
     bypass_text: String,
     probe_url: String,
     start_minimized: bool,
@@ -126,6 +128,8 @@ impl SettingsUi {
             local_socks_port: settings.local_socks_port.to_string(),
             local_http_port: settings.local_http_port.to_string(),
             auto_system_proxy: settings.auto_system_proxy,
+            system_proxy_mode: settings.system_proxy_mode,
+            pac_whitelist_text: format_bypass_list(&settings.pac_whitelist),
             bypass_text: format_bypass_list(&settings.bypass_list),
             probe_url: settings.probe_url.clone(),
             start_minimized: settings.start_minimized,
@@ -141,6 +145,8 @@ impl SettingsUi {
             local_socks_port,
             local_http_port,
             auto_system_proxy: self.auto_system_proxy,
+            system_proxy_mode: self.system_proxy_mode,
+            pac_whitelist: parse_bypass_list(&self.pac_whitelist_text),
             bypass_list: parse_bypass_list(&self.bypass_text),
             probe_url: self.probe_url.trim().to_owned(),
             start_minimized: self.start_minimized,
@@ -196,6 +202,7 @@ impl DesktopApp {
         install_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        install_text_styles(&cc.egui_ctx);
 
         let tray = match TrayManager::new() {
             Ok(tray) => Some(tray),
@@ -1077,22 +1084,76 @@ impl DesktopApp {
                     .color(MUTED),
                 );
                 ui.add_space(4.0);
-                ui.label("绕过列表（WinINet 通配符，分号或换行分隔）");
-                dirty |= ui
-                    .add(
-                        TextEdit::multiline(&mut draft.bypass_text)
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("localhost;127.*;10.*;172.16.*;192.168.*;<local>"),
-                    )
-                    .changed();
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(
+                        draft.auto_system_proxy && capabilities.system_proxy,
+                        |ui| {
+                            dirty |= ui
+                                .radio_value(
+                                    &mut draft.system_proxy_mode,
+                                    SystemProxyMode::Pac,
+                                    "PAC 模式（默认）",
+                                )
+                                .changed();
+                            dirty |= ui
+                                .radio_value(
+                                    &mut draft.system_proxy_mode,
+                                    SystemProxyMode::Manual,
+                                    "手动代理模式",
+                                )
+                                .changed();
+                        },
+                    );
+                });
                 ui.label(
-                    RichText::new(
-                        "检测到 PAC 自动代理脚本时，客户端会拒绝自动切换系统代理并提示。",
-                    )
+                    RichText::new(match draft.system_proxy_mode {
+                        SystemProxyMode::Pac => {
+                            "PAC 模式在连接期间通过本地 PAC 脚本设置系统代理，按下方规则分流；断开时恢复原设置（包括原有 PAC）。"
+                        }
+                        SystemProxyMode::Manual => {
+                            "手动代理模式直接写入 WinINet 代理设置；检测到系统已配置 PAC 时会拒绝应用并提示。"
+                        }
+                    })
                     .small()
                     .color(MUTED),
                 );
+                ui.add_space(4.0);
+                if draft.system_proxy_mode == SystemProxyMode::Pac {
+                    ui.label("白名单规则（通配符，分号或换行分隔；仅命中项走代理）");
+                    if let Some(host) = probe_host(&draft.probe_url) {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(host).monospace());
+                            ui.label(
+                                RichText::new("延迟测试地址，自动包含且不可删除")
+                                    .small()
+                                    .color(MUTED),
+                            );
+                        });
+                    }
+                    dirty |= ui
+                        .add(
+                            TextEdit::multiline(&mut draft.pac_whitelist_text)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("*.example.com;*.google.com"),
+                        )
+                        .changed();
+                    ui.label(
+                        RichText::new("延迟测试地址会自动加入白名单且不可删除；其余规则可自由编辑。")
+                            .small()
+                            .color(MUTED),
+                    );
+                } else {
+                    ui.label("绕过列表（WinINet 通配符，分号或换行分隔）");
+                    dirty |= ui
+                        .add(
+                            TextEdit::multiline(&mut draft.bypass_text)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("localhost;127.*;10.*;172.16.*;192.168.*;<local>"),
+                        )
+                        .changed();
+                }
             });
             ui.add_space(10.0);
 
@@ -1490,6 +1551,17 @@ fn install_fonts(ctx: &egui::Context) {
         FontData::from_static(BUNDLED_CJK_FONT),
         families,
     ));
+}
+
+const HINT_TEXT_SIZE: f32 = 12.0;
+
+fn install_text_styles(ctx: &egui::Context) {
+    ctx.all_styles_mut(|style| {
+        style.text_styles.insert(
+            egui::TextStyle::Small,
+            egui::FontId::proportional(HINT_TEXT_SIZE),
+        );
+    });
 }
 
 pub fn run_app(

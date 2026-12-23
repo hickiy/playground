@@ -18,6 +18,9 @@ use ss_client_core::{
 use tokio::{sync::mpsc, task::JoinHandle};
 use tracing::info;
 
+mod pac;
+pub use pac::{RunningPacServer, generate_pac_script, start_pac_server};
+
 const SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -43,6 +46,8 @@ pub enum EngineError {
     PortInUse(String),
     #[error("本地代理启动失败: {0}")]
     Start(String),
+    #[error("{0}")]
+    Pac(String),
     #[error("延迟探测失败: {0}")]
     Probe(String),
 }

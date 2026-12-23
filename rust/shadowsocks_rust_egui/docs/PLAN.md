@@ -1,6 +1,6 @@
 # Shadowsocks Rust + egui 跨平台代理客户端规划
 
-> 文档状态：v0.1 已落地（实现记录见第 16 节）  
+> 文档状态：v0.1 已落地（实现记录见第 16 节）；v0.2 新增 PAC 系统代理模式（见第 17 节）  
 > 更新日期：2026-12-23  
 > 第一阶段目标平台：Windows 10/11 x64  
 > 技术栈：Rust、shadowsocks-rust、egui / eframe
@@ -23,6 +23,7 @@
 - [14. 待决事项](#14-待决事项)
 - [15. 下一步](#15-下一步)
 - [16. v0.1 实现记录](#16-v01-实现记录)
+- [17. v0.2 实现记录：PAC 系统代理模式](#17-v02-实现记录pac-系统代理模式)
 
 ---
 
@@ -124,7 +125,7 @@ v0.1 的核心不是“功能多”，而是：
 
 | 版本 | 目标 |
 |---|---|
-| v0.2 | TUN 模式、规则与 DNS、提权助手 |
+| v0.2 | PAC 系统代理模式（默认）、TUN 模式、规则与 DNS、提权助手 |
 | v0.3 | 订阅（SIP008）、插件支持、自动更新 |
 | 后续 | macOS / Linux 适配、安装包、代码签名、迁移升级 |
 
@@ -244,7 +245,9 @@ Settings
   local_socks_port       : 默认 10808
   local_http_port        : 默认 1080
   auto_system_proxy      : bool
-  bypass_list            : WinINet 绕过模式列表
+  system_proxy_mode      : pac | manual（v0.2，默认 pac）
+  pac_whitelist          : PAC 白名单规则列表（仅命中项走代理）
+  bypass_list            : WinINet 绕过列表（手动代理模式的 ProxyOverride）
   probe_url              : 延迟测试 URL
   start_minimized        : bool
   launch_at_login        : bool
@@ -362,7 +365,7 @@ v0.1 涉及的值：
 约束与说明：
 
 - 系统代理只把 `http=`、`https=` 指向本地 HTTP 端口，**不写入 `socks=`**，避免应用自行解析 DNS 或行为不一致。
-- 若检测到 PAC（`AutoConfigURL`），不能假设 `ProxyEnable` 会生效。M0 验证后选择：明确提示用户关闭 PAC，或临时禁用 PAC 并在快照中恢复。
+- 若检测到 PAC（`AutoConfigURL`），不能假设 `ProxyEnable` 会生效。v0.1 手动代理模式选择提示用户关闭；v0.2 新增 PAC 模式，在连接期间临时替换 `AutoConfigURL` 并在断开时按快照恢复。
 - `ProxyOverride` 是 WinINet 通配符语法，不按 CIDR 规则实现。默认绕过列表可包含 `localhost;127.*;10.*;172.16.*;192.168.*;<local>`。
 - WinHTTP 是独立配置，v0.1 不修改；在 UI/文档中说明“系统代理不等同于全局代理”。
 - 系统代理操作只依赖 `HKCU`，v0.1 不需要管理员权限。
@@ -588,7 +591,7 @@ v0.1 涉及的值：
 以下事项在 M0 中通过原型验证并记录结论（ADR），不在 M0 前凭猜测定死：
 
 - `shadowsocks-service` 1.25.x 本地服务的公开 API、启动就绪判断、取消方式、端口释放与 UDP 行为。
-- Windows PAC（`AutoConfigURL`）与手动代理的优先级及安全处理方式：提示用户关闭，或临时禁用并恢复。
+- Windows PAC（`AutoConfigURL`）与手动代理的优先级及安全处理方式：提示用户关闭，或临时禁用并恢复（v0.1 手动模式拒绝并提示；v0.2 新增 PAC 模式临时替换并恢复）。
 - `tray-icon` 与当前 eframe / winit 版本的集成方式与事件循环行为。
 - 默认渲染器在目标 Windows 环境（含远程桌面）下的兼容性。
 - 系统代理快照需要包含的完整值集合（`ProxyEnable`、`ProxyServer`、`ProxyOverride`、`AutoConfigURL`、`AutoDetect` 等）。
@@ -665,3 +668,24 @@ v0.1 已按本规划落地，工作区版本为 `0.1.0`。主要实现与 M0 结
 - 未捆绑外部插件与 TUN：与规划一致，属于后续版本。
 - 中文字体采用 Noto Sans SC variable font（约 17 MB）直接内嵌，未做子集化；以包体换取完整字形覆盖，后续可评估子集化。
 - 未提供 Windows 安装包与代码签名，v0.1 提供便携 zip。
+
+---
+
+## 17. v0.2 实现记录：PAC 系统代理模式
+
+v0.2 在 v0.1 系统代理基础上新增 PAC 模式并设为默认，工作区版本为 `0.2.0`。
+
+### 17.1 设计
+
+- 设置新增 `system_proxy_mode: pac | manual`（默认 `pac`）与 `pac_whitelist: Vec<String>`（默认空）；保留 `auto_system_proxy` 开关。旧配置缺少字段时按默认值处理，无需迁移配置版本。
+- PAC 模式仅支持白名单：命中规则返回 `PROXY 127.0.0.1:<http_port>`，其余返回 `DIRECT`。PAC 脚本由 `crates/engine` 生成：`<local>` 映射为 `isPlainHostName(host)`，其余规则用 `shExpMatch`（小写匹配并做 JS 字符串转义）。
+- 设置页白名单采用与手动代理绕过列表相同的多行文本框（分号或换行分隔，保存时去空项、去重并规范化）。延迟测试地址的主机（`probe_host(probe_url)`）在生成 PAC 时始终作为第一条规则加入，不计入用户编辑的 `pac_whitelist`，UI 以只读行展示并标注“自动包含且不可删除”。
+- 探测 URL 变更纳入连接相关设置变更检测，提醒下次连接生效。
+- 本地 PAC 服务只监听 `127.0.0.1` 的临时端口，路径 `/proxy.pac`，返回 `application/x-ns-proxy-autoconfig`；随连接启动，在断开、连接失败回滚、引擎异常退出与程序退出时停止。
+- Windows PAC 模式写入 `AutoConfigURL=http://127.0.0.1:<pac_port>/proxy.pac` 与 `AutoDetect=0`，同时把 `ProxyEnable` / `ProxyServer` / `ProxyOverride` 指向本地代理，作为不读取 PAC 应用的兼容回退；系统原有 PAC 与手动代理设置会在连接期间被临时替换，断开时依据快照精确恢复。
+- 手动代理模式保持 v0.1 行为：检测到系统已配置 PAC 时拒绝自动应用并提示。
+
+### 17.2 已知限制
+
+- PAC 服务随进程存活；若进程异常退出，`AutoConfigURL` 会指向已关闭的本地端口，直到下次启动根据恢复日志还原（与 v0.1 本地代理端口行为一致）。
+- 仅影响读取 WinINet 系统代理/PAC 设置的应用，不等同于 TUN 全局代理。

@@ -91,12 +91,23 @@ fn normalize_server(server: &str) -> String {
     without_brackets.to_owned()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemProxyMode {
+    #[default]
+    Pac,
+    Manual,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub local_socks_port: u16,
     pub local_http_port: u16,
     pub auto_system_proxy: bool,
+    pub system_proxy_mode: SystemProxyMode,
+    /// Hosts that should go through the proxy in PAC mode; everything else connects directly.
+    pub pac_whitelist: Vec<String>,
     pub bypass_list: Vec<String>,
     pub probe_url: String,
     pub start_minimized: bool,
@@ -111,6 +122,8 @@ impl Default for Settings {
             local_socks_port: DEFAULT_LOCAL_SOCKS_PORT,
             local_http_port: DEFAULT_LOCAL_HTTP_PORT,
             auto_system_proxy: true,
+            system_proxy_mode: SystemProxyMode::Pac,
+            pac_whitelist: Vec::new(),
             bypass_list: default_bypass_list(),
             probe_url: DEFAULT_PROBE_URL.to_owned(),
             start_minimized: false,
@@ -124,10 +137,45 @@ impl Default for Settings {
 impl Settings {
     pub fn normalized(&self) -> Self {
         let mut settings = self.clone();
+        settings.pac_whitelist = normalize_bypass_list(&settings.pac_whitelist);
         settings.bypass_list = normalize_bypass_list(&settings.bypass_list);
         settings.probe_url = settings.probe_url.trim().to_owned();
         settings
     }
+
+    /// Rules actually used by PAC mode: the probe host is always included first so latency
+    /// tests go through the proxy, and cannot be removed by the user.
+    pub fn effective_pac_whitelist(&self) -> Vec<String> {
+        let mut rules = normalize_bypass_list(&self.pac_whitelist);
+        if let Some(host) = probe_host(&self.probe_url) {
+            rules.retain(|rule| !rule.eq_ignore_ascii_case(&host));
+            rules.insert(0, host);
+        }
+        rules
+    }
+}
+
+pub fn probe_host(probe_url: &str) -> Option<String> {
+    let trimmed = probe_url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .rsplit('@')
+        .next()
+        .unwrap_or_default();
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(host.to_lowercase())
 }
 
 pub fn normalize_bypass_list(items: &[String]) -> Vec<String> {
@@ -264,6 +312,33 @@ mod tests {
         let settings = Settings::default();
         assert_eq!(settings.local_socks_port, 10808);
         assert_eq!(settings.local_http_port, 1080);
+        assert_eq!(settings.system_proxy_mode, SystemProxyMode::Pac);
+        assert!(settings.pac_whitelist.is_empty());
+    }
+
+    #[test]
+    fn settings_from_v1_config_default_to_pac_mode() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "local_socks_port": 10808,
+            "local_http_port": 1080,
+            "auto_system_proxy": true,
+            "bypass_list": ["localhost"],
+            "probe_url": DEFAULT_PROBE_URL,
+        }))
+        .unwrap();
+        assert_eq!(settings.system_proxy_mode, SystemProxyMode::Pac);
+        assert!(settings.pac_whitelist.is_empty());
+
+        let manual: Settings = serde_json::from_value(serde_json::json!({
+            "system_proxy_mode": "manual",
+            "pac_whitelist": [" *.example.com ", "example.org;*.example.com"],
+        }))
+        .unwrap();
+        assert_eq!(manual.system_proxy_mode, SystemProxyMode::Manual);
+        assert_eq!(
+            manual.normalized().pac_whitelist,
+            vec!["*.example.com".to_owned(), "example.org".to_owned()]
+        );
     }
 
     #[test]
@@ -325,6 +400,45 @@ mod tests {
         assert_eq!(
             validate_settings(&settings),
             Err(ValidationError::InvalidProbeUrl)
+        );
+    }
+
+    #[test]
+    fn extracts_probe_host() {
+        assert_eq!(
+            probe_host("https://cp.cloudflare.com/generate_204"),
+            Some("cp.cloudflare.com".to_owned())
+        );
+        assert_eq!(
+            probe_host("http://User:Pass@127.0.0.1:8080/path?q=1"),
+            Some("127.0.0.1".to_owned())
+        );
+        assert_eq!(
+            probe_host("https://[2001:db8::1]:8443/generate_204"),
+            Some("2001:db8::1".to_owned())
+        );
+        assert_eq!(probe_host("ftp://example.com"), None);
+        assert_eq!(probe_host("https:///path"), None);
+    }
+
+    #[test]
+    fn effective_pac_whitelist_always_includes_probe_host() {
+        let settings = Settings {
+            pac_whitelist: vec!["*.example.com".to_owned()],
+            ..Settings::default()
+        };
+        assert_eq!(
+            settings.effective_pac_whitelist(),
+            vec!["cp.cloudflare.com".to_owned(), "*.example.com".to_owned()]
+        );
+
+        let settings = Settings {
+            pac_whitelist: vec!["*.example.com".to_owned(), "CP.Cloudflare.com".to_owned()],
+            ..Settings::default()
+        };
+        assert_eq!(
+            settings.effective_pac_whitelist(),
+            vec!["cp.cloudflare.com".to_owned(), "*.example.com".to_owned()]
         );
     }
 

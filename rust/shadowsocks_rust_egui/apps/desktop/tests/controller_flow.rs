@@ -21,7 +21,7 @@ use ss_client_core::{
     AppConfig, AppSnapshot, Autostart, Command, ConfigStore, ConnectionState, ControllerEvent,
     FileConfigStore, FileJournalStore, JournalStore, PlatformCapabilities, PlatformError,
     ProbeState, Profile, RestoreJournal, SecretStore, Settings, SystemProxy, SystemProxyConfig,
-    SystemProxySnapshot,
+    SystemProxyMode, SystemProxySnapshot,
 };
 use tempfile::TempDir;
 use tokio::{
@@ -173,6 +173,35 @@ impl FakeSystemProxy {
     }
 }
 
+fn apply_system_proxy_config(values: &mut serde_json::Value, config: &SystemProxyConfig) {
+    let object = values.as_object_mut().unwrap();
+    match config.mode {
+        SystemProxyMode::Manual => {
+            let server = format!("http=127.0.0.1:{0};https=127.0.0.1:{0}", config.http_port);
+            object.insert("ProxyEnable".to_owned(), serde_json::json!(1));
+            object.insert("ProxyServer".to_owned(), serde_json::json!(server));
+            object.insert(
+                "ProxyOverride".to_owned(),
+                serde_json::json!(config.bypass.join(";")),
+            );
+        }
+        SystemProxyMode::Pac => {
+            let server = format!("http=127.0.0.1:{0};https=127.0.0.1:{0}", config.http_port);
+            object.insert(
+                "AutoConfigURL".to_owned(),
+                serde_json::json!(config.pac_url.clone().unwrap_or_default()),
+            );
+            object.insert("ProxyEnable".to_owned(), serde_json::json!(1));
+            object.insert("ProxyServer".to_owned(), serde_json::json!(server));
+            object.insert(
+                "ProxyOverride".to_owned(),
+                serde_json::json!(config.bypass.join(";")),
+            );
+            object.insert("AutoDetect".to_owned(), serde_json::json!(0));
+        }
+    }
+}
+
 impl SystemProxy for FakeSystemProxy {
     fn snapshot(&self) -> Result<SystemProxySnapshot, PlatformError> {
         Ok(SystemProxySnapshot(self.values()))
@@ -183,14 +212,7 @@ impl SystemProxy for FakeSystemProxy {
         config: &SystemProxyConfig,
     ) -> Result<SystemProxySnapshot, PlatformError> {
         let mut values = self.values();
-        let server = format!("http=127.0.0.1:{0};https=127.0.0.1:{0}", config.http_port);
-        let object = values.as_object_mut().unwrap();
-        object.insert("ProxyEnable".to_owned(), serde_json::json!(1));
-        object.insert("ProxyServer".to_owned(), serde_json::json!(server));
-        object.insert(
-            "ProxyOverride".to_owned(),
-            serde_json::json!(config.bypass.join(";")),
-        );
+        apply_system_proxy_config(&mut values, config);
         Ok(SystemProxySnapshot(values))
     }
 
@@ -201,14 +223,7 @@ impl SystemProxy for FakeSystemProxy {
             return Err(PlatformError::new(error));
         }
         let mut values = state.values.clone();
-        let server = format!("http=127.0.0.1:{0};https=127.0.0.1:{0}", config.http_port);
-        let object = values.as_object_mut().unwrap();
-        object.insert("ProxyEnable".to_owned(), serde_json::json!(1));
-        object.insert("ProxyServer".to_owned(), serde_json::json!(server));
-        object.insert(
-            "ProxyOverride".to_owned(),
-            serde_json::json!(config.bypass.join(";")),
-        );
+        apply_system_proxy_config(&mut values, config);
         state.values = values.clone();
         Ok(SystemProxySnapshot(values))
     }
@@ -368,6 +383,7 @@ fn connect_ready_config(
         local_socks_port: socks_port,
         local_http_port: http_port,
         auto_system_proxy: true,
+        system_proxy_mode: SystemProxyMode::Manual,
         probe_url,
         ..Settings::default()
     };
@@ -556,8 +572,10 @@ async fn startup_restores_matching_pending_journal() {
     let harness = Harness::new();
     let original = harness.proxy.snapshot().unwrap();
     let applied = harness.proxy.expected_applied(&SystemProxyConfig {
+        mode: SystemProxyMode::Manual,
         http_port: 1080,
         bypass: vec!["localhost".to_owned()],
+        pac_url: None,
     });
     let applied = applied.unwrap();
     // Simulate a crash after applying the proxy: registry values equal applied.
@@ -588,8 +606,10 @@ async fn startup_does_not_overwrite_external_proxy_change() {
     let applied = harness
         .proxy
         .expected_applied(&SystemProxyConfig {
+            mode: SystemProxyMode::Manual,
             http_port: 1080,
             bypass: vec!["localhost".to_owned()],
+            pac_url: None,
         })
         .unwrap();
     let external = serde_json::json!({
@@ -697,6 +717,166 @@ async fn connect_and_disconnect_restores_system_proxy_and_probes() {
     // Local ports are released after disconnect.
     std::net::TcpListener::bind(localhost(socks_port)).unwrap();
     std::net::TcpListener::bind(localhost(http_port)).unwrap();
+
+    drain_events(&client);
+    client.send(Command::Shutdown).unwrap();
+    assert!(wait_until_exit(&client, Duration::from_secs(2)));
+    origin.abort();
+    ss_server.abort();
+}
+
+async fn fetch_http_url(url: &str) -> String {
+    let rest = url.strip_prefix("http://").unwrap();
+    let (addr, path) = rest.split_once('/').unwrap();
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!("GET /{path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK"));
+    response.split_once("\r\n\r\n").unwrap().1.to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connect_with_default_pac_mode_replaces_existing_pac_and_restores() {
+    let ss_port = free_port();
+    let ss_server = start_ss_server(ss_port, PASSWORD).await;
+    let (origin_port, origin) = start_http_origin().await;
+    let socks_port = free_port();
+    let http_port = free_port();
+    let profile = profile("PacDefault", ss_port);
+    let probe_url = format!("http://127.0.0.1:{origin_port}/generate_204");
+
+    let harness = Harness::new();
+    harness.secrets.insert(profile.id, PASSWORD);
+    let mut config = connect_ready_config(profile.clone(), socks_port, http_port, probe_url);
+    config.settings.system_proxy_mode = SystemProxyMode::Pac;
+    config.settings.pac_whitelist = vec![
+        "localhost".to_owned(),
+        "127.*".to_owned(),
+        "<local>".to_owned(),
+    ];
+    harness.save_config(&config);
+    let original = SystemProxySnapshot(serde_json::json!({
+        "ProxyEnable": 1,
+        "ProxyServer": "old.proxy:8080",
+        "ProxyOverride": "old-bypass",
+        "AutoConfigURL": "http://corp.example/proxy.pac",
+        "AutoDetect": 1,
+    }));
+    harness.proxy.set_external_proxy(original.0.clone());
+
+    let (client, _) = harness.spawn();
+    wait_snapshot(&client, Duration::from_secs(2), |_| true);
+    drain_events(&client);
+    client.send(Command::Connect { id: profile.id }).unwrap();
+    let connected = wait_snapshot(&client, Duration::from_secs(3), |snapshot| {
+        snapshot.connection.is_connected()
+    });
+    assert!(matches!(
+        connected.connection,
+        ConnectionState::Connected {
+            system_proxy_applied: true,
+            ..
+        }
+    ));
+
+    let values = harness.proxy.values();
+    let pac_url = values["AutoConfigURL"].as_str().unwrap().to_owned();
+    assert!(pac_url.starts_with("http://127.0.0.1:"));
+    assert!(pac_url.ends_with("/proxy.pac"));
+    assert_eq!(values["ProxyEnable"], serde_json::json!(1));
+    assert_eq!(values["AutoDetect"], serde_json::json!(0));
+    assert_eq!(
+        values["ProxyServer"],
+        serde_json::json!(format!(
+            "http=127.0.0.1:{http_port};https=127.0.0.1:{http_port}"
+        ))
+    );
+    assert_eq!(
+        values["ProxyOverride"],
+        serde_json::json!("localhost;127.*;10.*;172.16.*;192.168.*;<local>")
+    );
+    assert!(harness.journal_store.load().unwrap().is_some());
+
+    let script = fetch_http_url(&pac_url).await;
+    assert!(script.contains("isPlainHostName(host)"));
+    assert!(script.contains("shExpMatch(host, \"localhost\")"));
+    assert!(script.contains("shExpMatch(host, \"127.*\")"));
+    assert!(script.contains(&format!("return \"PROXY 127.0.0.1:{http_port}\";")));
+    assert!(script.contains("return \"DIRECT\";"));
+
+    let pac_port: u16 = pac_url
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    drain_events(&client);
+    client.send(Command::Disconnect).unwrap();
+    let disconnected = wait_snapshot(&client, Duration::from_secs(3), |snapshot| {
+        snapshot.connection == ConnectionState::Disconnected
+    });
+    assert!(!disconnected.proxy_recovery_pending);
+    assert_eq!(harness.proxy.current().unwrap(), original);
+    assert!(harness.journal_store.load().unwrap().is_none());
+    std::net::TcpListener::bind(localhost(pac_port)).unwrap();
+
+    drain_events(&client);
+    client.send(Command::Shutdown).unwrap();
+    assert!(wait_until_exit(&client, Duration::from_secs(2)));
+    origin.abort();
+    ss_server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connect_with_pac_whitelist_mode_proxies_only_matching_hosts() {
+    let ss_port = free_port();
+    let ss_server = start_ss_server(ss_port, PASSWORD).await;
+    let (origin_port, origin) = start_http_origin().await;
+    let socks_port = free_port();
+    let http_port = free_port();
+    let profile = profile("PacWhitelist", ss_port);
+    let probe_url = format!("http://127.0.0.1:{origin_port}/generate_204");
+
+    let harness = Harness::new();
+    harness.secrets.insert(profile.id, PASSWORD);
+    let mut config = connect_ready_config(profile.clone(), socks_port, http_port, probe_url);
+    config.settings.system_proxy_mode = SystemProxyMode::Pac;
+    config.settings.pac_whitelist = vec!["*.example.com".to_owned(), "example.org".to_owned()];
+    harness.save_config(&config);
+
+    let (client, _) = harness.spawn();
+    wait_snapshot(&client, Duration::from_secs(2), |_| true);
+    drain_events(&client);
+    client.send(Command::Connect { id: profile.id }).unwrap();
+    wait_snapshot(&client, Duration::from_secs(3), |snapshot| {
+        snapshot.connection.is_connected()
+    });
+
+    let pac_url = harness.proxy.values()["AutoConfigURL"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let script = fetch_http_url(&pac_url).await;
+    // The probe host (127.0.0.1) is always added first and cannot be removed.
+    assert!(script.contains(&format!(
+        "if (shExpMatch(host, \"127.0.0.1\") || shExpMatch(host, \"*.example.com\") || shExpMatch(host, \"example.org\")) return \"PROXY 127.0.0.1:{http_port}\";"
+    )));
+    assert!(
+        script.find("PROXY 127.0.0.1").unwrap() < script.find("return \"DIRECT\";").unwrap(),
+        "whitelist fallback must be DIRECT: {script}"
+    );
+    assert!(!script.contains("isPlainHostName(host)"));
+
+    drain_events(&client);
+    client.send(Command::Disconnect).unwrap();
+    wait_snapshot(&client, Duration::from_secs(3), |snapshot| {
+        snapshot.connection == ConnectionState::Disconnected
+    });
 
     drain_events(&client);
     client.send(Command::Shutdown).unwrap();
@@ -921,8 +1101,10 @@ async fn retry_proxy_recovery_after_startup_failure() {
     let applied = harness
         .proxy
         .expected_applied(&SystemProxyConfig {
+            mode: SystemProxyMode::Manual,
             http_port: 1080,
             bypass: vec!["localhost".to_owned()],
+            pac_url: None,
         })
         .unwrap();
     harness.proxy.set_external_proxy(applied.0.clone());

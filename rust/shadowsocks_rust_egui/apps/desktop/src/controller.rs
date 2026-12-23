@@ -7,10 +7,10 @@ use chrono::Utc;
 use ss_client_core::{
     AppConfig, AppSnapshot, Autostart, Command, ConfigStore, ConnectionState, ControllerEvent,
     JournalStore, Notice, NoticeLevel, PlatformCapabilities, ProbeState, Profile, RestoreJournal,
-    SecretStore, Settings, SystemProxy, SystemProxyConfig, validate_profile, validate_secret,
-    validate_settings,
+    SecretStore, Settings, SystemProxy, SystemProxyConfig, SystemProxyMode, validate_profile,
+    validate_secret, validate_settings,
 };
-use ss_client_engine::{self, LocalPorts, ProbeOutcome, RunningProxy};
+use ss_client_engine::{self, LocalPorts, ProbeOutcome, RunningPacServer, RunningProxy};
 use tokio::{sync::mpsc as tokio_mpsc, task::JoinHandle};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -78,6 +78,7 @@ struct Session {
     id: u64,
     profile_id: Uuid,
     proxy: RunningProxy,
+    pac_server: Option<RunningPacServer>,
     journal: Option<RestoreJournal>,
     probe_task: Option<JoinHandle<()>>,
 }
@@ -671,33 +672,64 @@ impl Actor {
             }
         };
 
+        let mut pac_server: Option<RunningPacServer> = None;
         let mut journal_opt = None;
         if settings.auto_system_proxy {
             if self.params.capabilities.system_proxy {
+                let mode = settings.system_proxy_mode;
+                let pac_url = if mode == SystemProxyMode::Pac {
+                    let script = ss_client_engine::generate_pac_script(
+                        ports.http,
+                        &settings.effective_pac_whitelist(),
+                    );
+                    let server = match ss_client_engine::start_pac_server(script).await {
+                        Ok(server) => server,
+                        Err(err) => {
+                            self.fail_connect(proxy, None, format!("无法启动本地 PAC 服务: {err}"))
+                                .await;
+                            return;
+                        }
+                    };
+                    let url = server.url();
+                    pac_server = Some(server);
+                    Some(url)
+                } else {
+                    None
+                };
                 let proxy_config = SystemProxyConfig {
+                    mode,
                     http_port: ports.http,
                     bypass: settings.bypass_list.clone(),
+                    pac_url,
                 };
                 let original = match self.params.system_proxy.snapshot() {
                     Ok(snapshot) => snapshot,
                     Err(err) => {
-                        self.fail_connect(proxy, format!("读取系统代理设置失败: {err}"))
-                            .await;
+                        self.fail_connect(
+                            proxy,
+                            pac_server,
+                            format!("读取系统代理设置失败: {err}"),
+                        )
+                        .await;
                         return;
                     }
                 };
                 let expected = match self.params.system_proxy.expected_applied(&proxy_config) {
                     Ok(snapshot) => snapshot,
                     Err(err) => {
-                        self.fail_connect(proxy, format!("无法设置系统代理: {err}"))
+                        self.fail_connect(proxy, pac_server, format!("无法设置系统代理: {err}"))
                             .await;
                         return;
                     }
                 };
                 let journal = RestoreJournal::new(original.clone(), expected);
                 if let Err(err) = self.params.journal_store.save(&journal) {
-                    self.fail_connect(proxy, format!("写入系统代理恢复日志失败: {err}"))
-                        .await;
+                    self.fail_connect(
+                        proxy,
+                        pac_server,
+                        format!("写入系统代理恢复日志失败: {err}"),
+                    )
+                    .await;
                     return;
                 }
 
@@ -712,7 +744,7 @@ impl Actor {
                                 Some(format!("应用系统代理失败且恢复原设置失败: {restore_err}"));
                         }
                     }
-                    self.fail_connect(proxy, format!("应用系统代理失败: {err}"))
+                    self.fail_connect(proxy, pac_server, format!("应用系统代理失败: {err}"))
                         .await;
                     return;
                 }
@@ -730,6 +762,7 @@ impl Actor {
             id: session_id,
             profile_id,
             proxy,
+            pac_server,
             journal: journal_opt,
             probe_task: None,
         });
@@ -746,7 +779,15 @@ impl Actor {
         self.start_probe();
     }
 
-    async fn fail_connect(&mut self, proxy: RunningProxy, message: String) {
+    async fn fail_connect(
+        &mut self,
+        proxy: RunningProxy,
+        pac_server: Option<RunningPacServer>,
+        message: String,
+    ) {
+        if let Some(server) = pac_server {
+            server.stop().await;
+        }
         proxy.stop().await;
         self.state = ConnectionState::Disconnected;
         self.probe = ProbeState::Idle;
@@ -884,6 +925,9 @@ impl Actor {
             if let Some(task) = session.probe_task {
                 task.abort();
             }
+            if let Some(server) = session.pac_server {
+                server.stop().await;
+            }
             session.proxy.stop().await;
         }
         self.state = ConnectionState::Disconnected;
@@ -912,6 +956,7 @@ impl Actor {
             id: _,
             profile_id: _,
             proxy,
+            pac_server,
             journal,
             probe_task,
         } = session;
@@ -959,6 +1004,9 @@ impl Actor {
             }
         }
 
+        if let Some(server) = pac_server {
+            server.stop().await;
+        }
         let _ = proxy.stop().await;
         self.state = ConnectionState::Disconnected;
         self.probe = ProbeState::Idle;
@@ -998,6 +1046,9 @@ impl Actor {
             != self.config.settings.local_socks_port
             || settings.local_http_port != self.config.settings.local_http_port
             || settings.auto_system_proxy != self.config.settings.auto_system_proxy
+            || settings.system_proxy_mode != self.config.settings.system_proxy_mode
+            || settings.pac_whitelist != self.config.settings.pac_whitelist
+            || settings.probe_url != self.config.settings.probe_url
             || settings.bypass_list != self.config.settings.bypass_list;
         let mut new_config = self.config.clone();
         new_config.settings = settings;
@@ -1101,6 +1152,9 @@ impl Actor {
         if let Some(session) = self.session.take() {
             if let Some(task) = session.probe_task {
                 task.abort();
+            }
+            if let Some(server) = session.pac_server {
+                server.stop().await;
             }
             session.proxy.stop().await;
         }
